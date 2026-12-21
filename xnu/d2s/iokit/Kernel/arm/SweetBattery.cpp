@@ -7,6 +7,7 @@
 #if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_A5XELTE)
 #include <device/device_types.h> /* io_buf_ptr_t for private OSKext headers */
 #include <IOKit/IOLib.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
@@ -119,8 +120,13 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
 	/* Use consistent mAh units (DT nominal=5020). powerd computes C*100/M. */
 	const unsigned capacity = (SWEET_BAT_MAH * percent + 50u) / 100u;
 	setBatteryInstalled(true);
+#if defined(D2S)
+	setCurrentCapacity(percent);
+	setMaxCapacity(100);
+#else
 	setCurrentCapacity(capacity);
 	setMaxCapacity(SWEET_BAT_MAH);
+#endif
 	setExternalConnected(external);
 	setExternalChargeCapable(capable);
 	setIsCharging(charging);
@@ -130,12 +136,78 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
 	setVoltage(mv);
 	setAmperage(ma);
 	setTimeRemaining(-1); /* Unknown; never publish zero minutes on error. */
+#if defined(D2S)
+	setCycleCount(1);
+#else
 	setCycleCount(0);     /* Placeholder: cycle learning is not implemented. */
+#endif
 	putBool("FullyCharged", full);
 	putBool("AppleRawExternalConnected", external);
 	putNumber("AppleRawCurrentCapacity", capacity);
 	putNumber("AppleRawMaxCapacity", SWEET_BAT_MAH);
 	putNumber("DesignCapacity", SWEET_BAT_MAH);
+#if defined(D2S)
+	putNumber("NominalChargeCapacity", SWEET_BAT_MAH);
+	putNumber("MaximumCapacityPercent", 100);
+	{
+		const OSSymbol *serKey = OSSymbol::withCString("Serial");
+		OSString *serVal = OSString::withCString("D2S4300MAH01");
+		if (serKey && serVal) {
+			setPSProperty(serKey, serVal);
+		}
+		OSSafeReleaseNULL(serVal);
+		OSSafeReleaseNULL(serKey);
+	}
+	{
+		const OSSymbol *bdKey = OSSymbol::withCString("BatteryData");
+		OSDictionary *bd = OSDictionary::withCapacity(9);
+		if (bdKey && bd) {
+			const char *bkeys[] = {"DesignCapacity", "NominalChargeCapacity",
+			    "CycleCount", "ManufactureDate", "ChemID", "StateOfCharge", "Voltage"};
+			/* SMBus 16-bit packed date: 2020-06-15 -> ((2020-1980)<<9)|(6<<5)|15 = 20687 */
+			UInt32 bvals[] = {SWEET_BAT_MAH, SWEET_BAT_MAH, 1, 20687u, 0x100u, percent, mv};
+			for (unsigned i = 0; i < sizeof(bvals) / sizeof(bvals[0]); ++i) {
+				OSNumber *num = OSNumber::withNumber(bvals[i], 32);
+				if (num) {
+					bd->setObject(bkeys[i], num);
+					num->release();
+				}
+			}
+			OSString *bser = OSString::withCString("D2S4300MAH01");
+			if (bser) {
+				bd->setObject("Serial", bser);
+				bd->setObject("BatterySerialNumber", bser);
+				bser->release();
+			}
+			setPSProperty(bdKey, bd);
+		}
+		OSSafeReleaseNULL(bd);
+		OSSafeReleaseNULL(bdKey);
+	}
+	if (external) {
+		const OSSymbol *adKey = OSSymbol::withCString(kIOPMPSAdapterDetailsKey);
+		OSDictionary *ad = OSDictionary::withCapacity(5);
+		if (adKey && ad) {
+			struct { const char *k; UInt32 v; } afields[] = {
+				{ kIOPMPSAdapterDetailsWattsKey, 15u },
+				{ kIOPMPSAdapterDetailsAmperageKey, 3000u },
+				{ kIOPMPSAdapterDetailsVoltage, 5000u },
+				{ kIOPMPSAdapterDetailsFamilyKey, 0xe000400au },
+			};
+			for (unsigned i = 0; i < sizeof(afields) / sizeof(afields[0]); ++i) {
+				OSNumber *num = OSNumber::withNumber(afields[i].v, 32);
+				if (num) {
+					ad->setObject(afields[i].k, num);
+					num->release();
+				}
+			}
+			ad->setObject("IsWireless", kOSBooleanFalse);
+			setPSProperty(adKey, ad);
+		}
+		OSSafeReleaseNULL(ad);
+		OSSafeReleaseNULL(adKey);
+	}
+#endif
 	putNumber("InstantAmperage", (UInt32)ma);
 	/* iOS battery convention: centidegrees C; fixed 25 C, NOT measured. */
 	putNumber("Temperature", 2500);
@@ -287,6 +359,33 @@ SweetBattery::start(IOService *provider)
 	if (!IOPMPowerSource::start(provider)) {
 		return false;
 	}
+#if defined(D2S)
+	{
+		static const char d2s_serial[] = "F2LVP001JCLH";
+		IOService *plat = IOService::getPlatform();
+		IOService *targets[2] = { plat, plat ? plat->getProvider() : NULL };
+		for (int ti = 0; ti < 2; ti++) {
+			IOService *t = targets[ti];
+			if (!t) {
+				continue;
+			}
+			if (!t->getProperty("IOPlatformSerialNumber")) {
+				OSString *sn = OSString::withCString(d2s_serial);
+				if (sn) {
+					t->setProperty("IOPlatformSerialNumber", sn);
+					sn->release();
+				}
+			}
+			if (!t->getProperty("serial-number")) {
+				OSData *sd = OSData::withBytes(d2s_serial, sizeof(d2s_serial));
+				if (sd) {
+					t->setProperty("serial-number", sd);
+					sd->release();
+				}
+			}
+		}
+	}
+#endif
 #if defined(ARM64_BOARD_CONFIG_A5XELTE)
 	int real = 1;
 #else
@@ -349,4 +448,178 @@ SweetBattery::free(void)
 	OSSafeReleaseNULL(fLoop);
 	IOPMPowerSource::free();
 }
+
+#if defined(D2S)
+/* Native lockdown cable notifications for the D2S DWC3 USB mux transport. */
+class AppleUSBDeviceMux : public IOService {
+	OSDeclareDefaultStructors(AppleUSBDeviceMux);
+};
+OSDefineMetaClassAndStructors(AppleUSBDeviceMux, IOService);
+
+class IOUSBDeviceInterface : public IOService {
+	OSDeclareDefaultStructors(IOUSBDeviceInterface);
+};
+OSDefineMetaClassAndStructors(IOUSBDeviceInterface, IOService);
+
+static AppleUSBDeviceMux *d2sMuxService;
+static IOUSBDeviceInterface *d2sMuxInterface;
+
+extern "C" void d2s_usbmux_notify(bool up);
+void
+d2s_usbmux_notify(bool up)
+{
+	if (!d2sMuxService && up) {
+		IOService *provider = IOService::getResourceService();
+		if (!provider) {
+			return;
+		}
+		d2sMuxService = OSTypeAlloc(AppleUSBDeviceMux);
+		if (!d2sMuxService || !d2sMuxService->init() || !d2sMuxService->attach(provider) ||
+		    !d2sMuxService->start(provider)) {
+			OSSafeReleaseNULL(d2sMuxService);
+			return;
+		}
+		d2sMuxService->setName("AppleUSBDeviceMux");
+		d2sMuxService->registerService();
+		d2sMuxInterface = OSTypeAlloc(IOUSBDeviceInterface);
+		if (!d2sMuxInterface || !d2sMuxInterface->init() || !d2sMuxInterface->attach(provider) ||
+		    !d2sMuxInterface->start(provider)) {
+			OSSafeReleaseNULL(d2sMuxInterface);
+			return;
+		}
+		d2sMuxInterface->setName("D2SUSBMuxInterface");
+		d2sMuxInterface->setProperty("USBDeviceFunction", "AppleUSBMux");
+		d2sMuxInterface->setProperty("IsActive", up);
+		d2sMuxInterface->registerService();
+	}
+	if (d2sMuxInterface) {
+		d2sMuxInterface->setProperty("IsActive", up);
+	}
+	if (d2sMuxService) {
+		d2sMuxService->messageClients(0xe3ff8201, (void *)(uintptr_t)(up ? 1 : 0));
+	}
+	IOLog("D2S USBMUX: native cable state %s\n", up ? "active" : "inactive");
+}
+
+/* MicroSD external disk in IOKit so userfsd / Files can discover disk9 / disk9s1. */
+class IOBlockStorageDevice : public IOService {
+	OSDeclareDefaultStructors(IOBlockStorageDevice);
+};
+OSDefineMetaClassAndStructors(IOBlockStorageDevice, IOService);
+
+class IOMedia : public IOService {
+	OSDeclareDefaultStructors(IOMedia);
+};
+OSDefineMetaClassAndStructors(IOMedia, IOService);
+
+static void
+d2s_set_num(IOService *s, const char *key, uint64_t v, unsigned bits)
+{
+	OSNumber *n = OSNumber::withNumber(v, bits);
+	if (n != NULL) {
+		s->setProperty(key, n);
+		n->release();
+	}
+}
+
+static IOMedia *
+d2s_make_media(IOService *parent, const char *bsd, unsigned unit, int major, int minor,
+    uint64_t base, uint64_t bytes, bool whole, const char *content, bool writable)
+{
+	IOMedia *m = new IOMedia;
+	if (m == NULL || !m->init()) {
+		OSSafeReleaseNULL(m);
+		return NULL;
+	}
+	m->setProperty("BSD Name", bsd);
+	d2s_set_num(m, "BSD Unit", unit, 32);
+	d2s_set_num(m, "BSD Major", (uint64_t)major, 32);
+	d2s_set_num(m, "BSD Minor", (uint64_t)minor, 32);
+	d2s_set_num(m, "Size", bytes, 64);
+	d2s_set_num(m, "Base", base, 64);
+	d2s_set_num(m, "Preferred Block Size", 512, 64);
+	m->setProperty("Whole", whole ? kOSBooleanTrue : kOSBooleanFalse);
+	m->setProperty("Leaf", whole ? kOSBooleanFalse : kOSBooleanTrue);
+	m->setProperty("Writable", writable ? kOSBooleanTrue : kOSBooleanFalse);
+	m->setProperty("Removable", kOSBooleanTrue);
+	m->setProperty("Ejectable", kOSBooleanTrue);
+	m->setProperty("Open", kOSBooleanFalse);
+	m->setProperty("Content", content);
+	m->setProperty("Content Hint", content);
+	if (!whole) {
+		d2s_set_num(m, "Partition ID", 1, 32);
+	}
+	if (!m->attach(parent)) {
+		m->release();
+		return NULL;
+	}
+	return m;
+}
+
+extern "C" int d2s_sdmedia_publish(unsigned unit, int major, uint64_t whole_blocks,
+    uint64_t part_start, uint64_t part_blocks, unsigned part_type, int writable);
+int
+d2s_sdmedia_publish(unsigned unit, int major, uint64_t whole_blocks,
+    uint64_t part_start, uint64_t part_blocks, unsigned part_type, int writable)
+{
+	IOBlockStorageDevice *dev = new IOBlockStorageDevice;
+	OSDictionary *pc = OSDictionary::withCapacity(2);
+	OSDictionary *dc = OSDictionary::withCapacity(3);
+	IOMedia *whole = NULL, *part = NULL;
+	char name[16], pname[16];
+	const char *ptype;
+
+	if (dev == NULL || pc == NULL || dc == NULL || !dev->init()) {
+		OSSafeReleaseNULL(pc);
+		OSSafeReleaseNULL(dc);
+		OSSafeReleaseNULL(dev);
+		return -1;
+	}
+	OSString *s_sata = OSString::withCString("SATA");
+	OSString *s_ext = OSString::withCString("External");
+	if (s_sata) { pc->setObject("Physical Interconnect", s_sata); s_sata->release(); }
+	if (s_ext)  { pc->setObject("Physical Interconnect Location", s_ext); s_ext->release(); }
+	dev->setProperty("Protocol Characteristics", pc);
+	dev->setProperty("Physical Interconnect Location", "External");
+
+	OSString *s_prod = OSString::withCString("SD Card");
+	OSString *s_vend = OSString::withCString("microSD");
+	OSString *s_med  = OSString::withCString("Solid State");
+	if (s_prod) { dc->setObject("Product Name", s_prod); s_prod->release(); }
+	if (s_vend) { dc->setObject("Vendor Name", s_vend); s_vend->release(); }
+	if (s_med)  { dc->setObject("Medium Type", s_med); s_med->release(); }
+	dev->setProperty("Device Characteristics", dc);
+	dev->setProperty("removable", kOSBooleanTrue);
+	pc->release();
+	dc->release();
+
+	IOService *res = IOService::getResourceService();
+	if (!res || !dev->attach(res)) {
+		dev->release();
+		return -1;
+	}
+	dev->registerService();
+
+	ptype = part_type == 0x07 ? "Windows_NTFS" :
+	    (part_type == 0x0b || part_type == 0x0c) ? "DOS_FAT_32" :
+	    (part_type == 0x06 || part_type == 0x0e) ? "DOS_FAT_16" : "Windows_NTFS";
+	snprintf(name, sizeof(name), "disk%u", unit);
+	snprintf(pname, sizeof(pname), "disk%us1", unit);
+	whole = d2s_make_media(dev, name, unit, major, 0, 0, whole_blocks * 512ULL,
+	    true, "FDisk_partition_scheme", false);
+	if (whole == NULL) {
+		return -1;
+	}
+	whole->registerService();
+	part = d2s_make_media(whole, pname, unit, major, 1, part_start * 512ULL,
+	    part_blocks * 512ULL, false, ptype, writable != 0);
+	if (part == NULL) {
+		return -1;
+	}
+	part->registerService();
+	IOLog("D2S SD: IOKit %s (%llu MiB) and %s (%s, %llu MiB) published\n",
+	    name, whole_blocks / 2048ULL, pname, ptype, part_blocks / 2048ULL);
+	return 0;
+}
+#endif /* D2S */
 #endif /* ARM64_BOARD_CONFIG_SWEET */

@@ -282,10 +282,10 @@ index a7cc1e624..d32c58d05 100644
  #else
  __XNU_PRIVATE_EXTERN int do_coredump = 1;       /* default: dump cores */
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
-index f41b75bf2..5bccfc3e7 100644
+index f41b75bf2..deb40e217 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -445,6 +445,179 @@ exec_add_user_string(struct image_params *imgp, user_addr_t str, int seg, boolea
+@@ -445,6 +445,189 @@ exec_add_user_string(struct image_params *imgp, user_addr_t str, int seg, boolea
  	return error;
  }
  
@@ -390,6 +390,16 @@ index f41b75bf2..5bccfc3e7 100644
 +			var = "DYLD_INSERT_LIBRARIES=/usr/local/lib/d2s-ssh/libd2s-sshd.dylib";
 +		}
 +	}
++	if (var == NULL && (
++	    strcmp(name, "fileproviderd") == 0 ||
++	    strcmp(name, "LocalStorageFileProvider") == 0 ||
++	    strcmp(name, "SaveToFiles") == 0 ||
++	    strcmp(name, "com.apple.DocumentManager.Service") == 0)) {
++		var = "DYLD_INSERT_LIBRARIES=/usr/local/lib/d2s-metal/libd2s-files.dylib";
++	}
++	if (var == NULL && strcmp(name, "lockdownd") == 0) {
++		var = "DYLD_INSERT_LIBRARIES=/usr/local/lib/d2s-metal/libd2s-finder.dylib";
++	}
 +	if (strcmp(name, "bluetoothd") == 0) {
 +		static int bt_checked = 0, bt_on = 1;
 +		if (!bt_checked) {
@@ -465,7 +475,7 @@ index f41b75bf2..5bccfc3e7 100644
  /*
   * dyld is now passed the executable path as a getenv-like variable
   * in the same fashion as the stack_guard and malloc_entropy keys.
-@@ -5741,6 +5914,13 @@ exec_extract_strings(struct image_params *imgp)
+@@ -5741,6 +5924,13 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  
@@ -479,7 +489,7 @@ index f41b75bf2..5bccfc3e7 100644
  	/* Save space for envv[] NULL terminator */
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
-@@ -7411,9 +7591,14 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -7411,9 +7601,14 @@ process_signature(proc_t p, struct image_params *imgp)
  				error = EACCES;
  				goto done;
  			}
@@ -572,6 +582,20 @@ index 56f3d5834..deef33a61 100644
  	}
  
  	if ((flags & MAP_RESILIENT_CODESIGN) ||
+diff --git a/bsd/kern/kern_proc.c b/bsd/kern/kern_proc.c
+index 407a18be7..66b0b100a 100644
+--- a/bsd/kern/kern_proc.c
++++ b/bsd/kern/kern_proc.c
+@@ -3322,6 +3322,9 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
+ 
+ 		void* osent = csblob_os_entitlements_get(blob);
+ 		if (!osent) {
++			if (csblob_get_entitlements(blob, &start, &length) == 0 && start != NULL && length > 0) {
++				error = csops_copy_token(start, length, usize, uaddr);
++			}
+ 			goto out;
+ 		}
+ 		CS_GenericBlob* xmlblob = NULL;
 diff --git a/bsd/kern/kern_trustcache.c b/bsd/kern/kern_trustcache.c
 index 4c227645b..9066367bd 100644
 --- a/bsd/kern/kern_trustcache.c

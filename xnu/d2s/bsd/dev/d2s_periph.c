@@ -16,14 +16,20 @@
 #include <sys/sysctl.h>
 #include <sys/errno.h>
 #include <sys/conf.h>
+#include <sys/disk.h>
 #include <sys/fcntl.h>
 #include <sys/uio.h>
 #include <sys/reboot.h>
 #include <miscfs/devfs/devfs.h>
 #include <kern/clock.h>
+#include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <kern/sched_prim.h>
+#include <kern/startup.h>
 #include <kern/thread.h>
+#include <machine/machine_routines.h>
+#include <netinet/in.h>
+#include <sys/kpi_socket.h>
 #include <arm/caches_internal.h>
 #include <vm/pmap.h>
 #include <vm/vm_kern.h>
@@ -34,6 +40,9 @@ extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size,
     unsigned int flags);
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 extern int reboot_kernel(int howto, char *message);
+extern void d2s_usbmux_notify(bool up);
+extern int d2s_sdmedia_publish(unsigned unit, int major, uint64_t whole_blocks,
+    uint64_t part_start, uint64_t part_blocks, unsigned part_type, int writable);
 
 static LCK_GRP_DECLARE(periph_lck_grp, "d2s_periph");
 static LCK_MTX_DECLARE(periph_lock, &periph_lck_grp);
@@ -427,26 +436,40 @@ sysctl_d2s_torch SYSCTL_HANDLER_ARGS
 #define DEPCMD_SETEPCONFIG      1u
 #define DEPCMD_SETTRANSFRESOURCE 2u
 #define DEPCMD_SETSTALL         4u
+#define DEPCMD_CLEARSTALL       5u
 #define DEPCMD_STARTTRANSFER    6u
+#define DEPCMD_ENDTRANSFER      8u
 #define DEPCMD_DEPSTARTCFG      9u
 #define DEPCMD_CMDACT           (1u << 10)
+#define DEPCMD_HIPRI_FORCERM    (1u << 11)
+#define DEPCMD_PARAM(x)         ((uint32_t)(x) << 16)
+#define DEPCMD_RSC_IDX(x)       (((x) >> 16) & 0x7fu)
 
 #define TRB_HWO                 (1u << 0)
 #define TRB_LST                 (1u << 1)
 #define TRB_ISP_IMI             (1u << 10)
 #define TRB_IOC                 (1u << 11)
+#define TRBCTL_NORMAL           (1u << 4)
 #define TRBCTL_SETUP            (2u << 4)
 #define TRBCTL_STATUS2          (3u << 4)
 #define TRBCTL_STATUS3          (4u << 4)
 #define TRBCTL_DATA             (5u << 4)
 
+#define PEP_MUX_OUT             2u
+#define PEP_MUX_IN              3u
+
 #define UD_EVT_OFF              0x0000u
 #define UD_EVT_SIZE             0x1000u
 #define UD_TRB_OUT              0x1000u
-#define UD_TRB_IN               0x1010u
-#define UD_SETUP                0x1040u
-#define UD_DATA                 0x1100u
-#define UD_SIZE                 0x4000u
+#define UD_TRB_IN               0x1040u
+#define UD_TRB_MUX_OUT          0x1080u
+#define UD_TRB_MUX_IN           0x10c0u
+#define UD_SETUP                0x1200u
+#define UD_DATA                 0x1300u
+#define UD_MUX_OUT              0x2000u
+#define UD_MUX_IN               0x6000u
+#define UD_MUX_BUF              16384u
+#define UD_SIZE                 0xC000u
 
 static vm_offset_t g_pmu, g_dwc3, g_usbphy;
 
@@ -455,6 +478,7 @@ static struct {
 	uint64_t    dma_pa;
 	uint32_t    evt_pos;
 	volatile bool run;
+	volatile bool want_replug;
 	bool        thread_started;
 	int         sleep_chan;
 	enum { UEP0_SETUP, UEP0_DATA, UEP0_WAIT_STATUS2, UEP0_WAIT_STATUS3, UEP0_STATUS } state;
@@ -467,12 +491,598 @@ static struct {
 	uint32_t    speed;
 	uint32_t    addr;
 	bool        configured;
+	uint8_t     mux_halted; /* bit 0: 0x01 OUT, bit 1: 0x81 IN */
+	bool        mux_zlp;
+	uint32_t    mux_rx_pending;
+	uint64_t    mux_tx_bytes;
+	uint64_t    mux_rx_bytes;
+	struct {
+		bool     active;
+		uint32_t rsc;
+		uint32_t len;
+	} ep[4];
 	uint32_t    u2_before;
 	uint32_t    u2_after;
 	uint32_t    ep_fail_step;
 	uint32_t    ep_fail_val;
 	char        status[128];
 } g_ud = { .status = "stopped" };
+
+/* ---- In-kernel Apple usbmux v2 bridge -> 127.0.0.1:62078 (lockdownd) ---- */
+
+#define D2S_MUX_MAX             65536u
+#define D2S_MUX_MAGIC           0xfeedfaceu
+#define D2S_MQ                  16u
+#define D2S_MC                  16u
+#define D2S_MW                  65536u
+
+static inline uint16_t
+d2s_mux_get16(const uint8_t *p)
+{
+	return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
+}
+
+static inline uint32_t
+d2s_mux_get32(const uint8_t *p)
+{
+	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+	       ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static inline void
+d2s_mux_put16(uint8_t *p, uint16_t v)
+{
+	p[0] = (uint8_t)(v >> 8);
+	p[1] = (uint8_t)v;
+}
+
+static inline void
+d2s_mux_put32(uint8_t *p, uint32_t v)
+{
+	p[0] = (uint8_t)(v >> 24);
+	p[1] = (uint8_t)(v >> 16);
+	p[2] = (uint8_t)(v >> 8);
+	p[3] = (uint8_t)v;
+}
+
+static inline int
+d2s_mux_frame(const uint8_t *p, size_t n, int version)
+{
+	if (n < 8) {
+		return 0;
+	}
+	uint32_t len = d2s_mux_get32(p + 4);
+	uint32_t header = version >= 2 ? 16u : 8u;
+	if (len < header || len > D2S_MUX_MAX) {
+		return -1;
+	}
+	if (n < header) {
+		return 0;
+	}
+	if (version >= 2 && d2s_mux_get32(p + 8) != D2S_MUX_MAGIC) {
+		return -1;
+	}
+	return n < len ? 0 : (int)len;
+}
+
+struct d2s_mux_packet {
+	size_t  len;
+	uint8_t bytes[D2S_MUX_MAX];
+};
+
+struct d2s_mux_conn {
+	socket_t so;
+	uint16_t host, port;
+	uint32_t seq, ack, una, window;
+	size_t   pending;
+	bool     connecting, synack, established, ack_due;
+	uint64_t deadline;
+	uint8_t *input;
+};
+
+static LCK_GRP_DECLARE(d2s_mux_grp, "d2s-usbmux");
+static LCK_SPIN_DECLARE(d2s_mux_lock, &d2s_mux_grp);
+static struct d2s_mux_packet *g_mq_rx, *g_mq_tx;
+static struct d2s_mux_conn *g_mc;
+static uint32_t g_rxhead, g_rxtail, g_txhead, g_txtail, g_mux_gen, g_mux_wgen;
+static int g_mux_wake;
+static uint32_t g_mux_activity;
+static bool g_mux_started, g_mux_link;
+static unsigned g_mux_ver;
+static bool g_lockdown_refused;
+static uint64_t g_lockdown_probe_at;
+static uint16_t g_mux_txseq, g_mux_rxseq;
+static uint64_t g_mux_pkts, g_mux_conns, g_mux_bad;
+static uint8_t g_mux_asm[D2S_MUX_MAX], g_mux_out[D2S_MUX_MAX];
+static size_t g_mux_assembled;
+
+static bool
+d2s_mux_enqueue(const uint8_t *bytes, size_t length)
+{
+	bool ok = false;
+	lck_spin_lock(&d2s_mux_lock);
+	if (g_mux_link && g_mux_wgen == g_mux_gen && g_mq_tx &&
+	    (g_txhead - g_txtail) < D2S_MQ && length <= D2S_MUX_MAX) {
+		struct d2s_mux_packet *p = &g_mq_tx[g_txhead % D2S_MQ];
+		p->len = length;
+		memcpy(p->bytes, bytes, length);
+		g_txhead++;
+		ok = true;
+	}
+	lck_spin_unlock(&d2s_mux_lock);
+	if (ok) {
+		thread_wakeup(&g_ud.sleep_chan);
+	}
+	return ok;
+}
+
+static size_t
+d2s_usbmux_tx(uint8_t *bytes, size_t cap)
+{
+	size_t n = 0;
+	lck_spin_lock(&d2s_mux_lock);
+	if (g_mq_tx && g_txtail != g_txhead && g_mq_tx[g_txtail % D2S_MQ].len <= cap) {
+		n = g_mq_tx[g_txtail % D2S_MQ].len;
+		memcpy(bytes, g_mq_tx[g_txtail % D2S_MQ].bytes, n);
+		g_txtail++;
+	}
+	lck_spin_unlock(&d2s_mux_lock);
+	return n;
+}
+
+static bool
+d2s_usbmux_rx(const uint8_t *bytes, size_t length)
+{
+	bool ok = false;
+	lck_spin_lock(&d2s_mux_lock);
+	if (g_mux_link && g_mq_rx && (g_rxhead - g_rxtail) < D2S_MQ && length <= D2S_MUX_MAX) {
+		struct d2s_mux_packet *p = &g_mq_rx[g_rxhead % D2S_MQ];
+		p->len = length;
+		memcpy(p->bytes, bytes, length);
+		g_rxhead++;
+		ok = true;
+	}
+	lck_spin_unlock(&d2s_mux_lock);
+	if (ok) {
+		thread_wakeup(&g_mux_wake);
+	}
+	return ok;
+}
+
+static size_t
+d2s_mux_header(uint32_t proto, size_t payload)
+{
+	size_t h = g_mux_ver >= 2 ? 16u : 8u;
+	memset(g_mux_out, 0, h);
+	d2s_mux_put32(g_mux_out, proto);
+	d2s_mux_put32(g_mux_out + 4, (uint32_t)(h + payload));
+	if (g_mux_ver >= 2) {
+		d2s_mux_put32(g_mux_out + 8, D2S_MUX_MAGIC);
+		d2s_mux_put16(g_mux_out + 12, g_mux_txseq);
+		d2s_mux_put16(g_mux_out + 14, g_mux_rxseq);
+	}
+	return h;
+}
+
+static bool
+d2s_mux_tcp(struct d2s_mux_conn *c, uint8_t flags, const uint8_t *data, size_t n)
+{
+	size_t h = d2s_mux_header(6, 20 + n);
+	uint8_t *t = g_mux_out + h;
+	memset(t, 0, 20);
+	d2s_mux_put16(t, c->port);
+	d2s_mux_put16(t + 2, c->host);
+	d2s_mux_put32(t + 4, c->seq);
+	d2s_mux_put32(t + 8, c->ack);
+	t[12] = 0x50;
+	t[13] = flags;
+	d2s_mux_put16(t + 14, (uint16_t)((D2S_MW - c->pending) >> 8));
+	if (n) {
+		memcpy(t + 20, data, n);
+	}
+	bool ok = d2s_mux_enqueue(g_mux_out, h + 20 + n);
+	if (ok) {
+		g_mux_txseq++;
+	}
+	return ok;
+}
+
+static void
+d2s_mux_close(struct d2s_mux_conn *c, bool reset)
+{
+	if (reset) {
+		(void)d2s_mux_tcp(c, 4, NULL, 0);
+	}
+	if (c->so) {
+		sock_close(c->so);
+	}
+	uint8_t *input = c->input;
+	memset(c, 0, sizeof(*c));
+	c->input = input;
+}
+
+static void
+d2s_mux_reset(void)
+{
+	for (unsigned i = 0; i < D2S_MC; i++) {
+		d2s_mux_close(&g_mc[i], false);
+	}
+	g_mux_ver = 0;
+	g_mux_txseq = 0;
+	g_mux_rxseq = 0xffff;
+	g_mux_assembled = 0;
+}
+
+static void
+d2s_mux_input(const uint8_t *p, size_t length)
+{
+	uint32_t protocol = d2s_mux_get32(p);
+	size_t h = g_mux_ver >= 2 ? 16u : 8u;
+	if (g_mux_ver >= 2) {
+		g_mux_rxseq = d2s_mux_get16(p + 12);
+	}
+	if (protocol == 0) {
+		if (length != 20 || g_mux_ver || d2s_mux_get32(p + 8) < 1) {
+			g_mux_bad++;
+			return;
+		}
+		size_t n = d2s_mux_header(0, 12);
+		d2s_mux_put32(g_mux_out + n, 2);
+		d2s_mux_put32(g_mux_out + n + 4, 0);
+		d2s_mux_put32(g_mux_out + n + 8, 0);
+		if (d2s_mux_enqueue(g_mux_out, n + 12)) {
+			g_mux_ver = 2;
+			g_mux_txseq = 0;
+			g_mux_rxseq = 0xffff;
+			printf("D2S USBMUX: version 2 negotiated\n");
+		}
+		return;
+	}
+	if (protocol == 2) {
+		if (g_mux_ver == 2 && length == 17 && p[16] == 7) {
+			g_mux_txseq = 0;
+			g_mux_rxseq = 0;
+		} else {
+			g_mux_bad++;
+		}
+		return;
+	}
+	if (protocol != 6 || !g_mux_ver || length < h + 20) {
+		g_mux_bad++;
+		return;
+	}
+	const uint8_t *t = p + h;
+	size_t th = (size_t)(t[12] >> 4) * 4u;
+	if (th < 20 || th > length - h) {
+		g_mux_bad++;
+		return;
+	}
+	size_t n = length - h - th;
+	uint16_t host = d2s_mux_get16(t), port = d2s_mux_get16(t + 2);
+	uint32_t seq = d2s_mux_get32(t + 4), ack = d2s_mux_get32(t + 8);
+	uint32_t window = (uint32_t)d2s_mux_get16(t + 14) << 8;
+	uint8_t flags = t[13];
+	struct d2s_mux_conn *c = NULL;
+	for (unsigned i = 0; i < D2S_MC; i++) {
+		if (g_mc[i].so && g_mc[i].host == host && g_mc[i].port == port) {
+			c = &g_mc[i];
+			break;
+		}
+	}
+	if (flags & 4) {
+		if (c) {
+			d2s_mux_close(c, false);
+		}
+		return;
+	}
+	if ((flags & 2) && !c) {
+		for (unsigned i = 0; i < D2S_MC; i++) {
+			if (!g_mc[i].so) {
+				c = &g_mc[i];
+				break;
+			}
+		}
+		if (!c) {
+			struct d2s_mux_conn rejected = { .host = host, .port = port, .ack = seq + 1 };
+			(void)d2s_mux_tcp(&rejected, 4, NULL, 0);
+			return;
+		}
+		uint8_t *input = c->input;
+		memset(c, 0, sizeof(*c));
+		c->input = input;
+		c->host = host;
+		c->port = port;
+		c->ack = seq + 1;
+		c->window = window;
+		int error = sock_socket(PF_INET, SOCK_STREAM, 0, NULL, NULL, &c->so);
+		struct sockaddr_in a = {
+			.sin_len = sizeof(a),
+			.sin_family = AF_INET,
+			.sin_port = htons(port),
+			.sin_addr.s_addr = htonl(0x7f000001u)
+		};
+		if (!error) {
+			error = sock_connect(c->so, (struct sockaddr *)&a, MSG_DONTWAIT);
+		}
+		if (error && error != EINPROGRESS) {
+			if (port == 62078) {
+				g_lockdown_refused = true;
+			}
+			d2s_mux_close(c, true);
+			return;
+		}
+		c->connecting = true;
+		uint64_t timeout;
+		nanoseconds_to_absolutetime(3ULL * NSEC_PER_SEC, &timeout);
+		c->deadline = mach_absolute_time() + timeout;
+		g_mux_conns++;
+		printf("D2S USBMUX: host port %u -> native port %u\n", host, port);
+		return;
+	}
+	if (!c) {
+		return;
+	}
+	if (flags != 0x10) {
+		d2s_mux_close(c, true);
+		return;
+	}
+	if ((int32_t)(ack - c->una) >= 0 && (int32_t)(c->seq - ack) >= 0) {
+		c->una = ack;
+		if (c->synack && ack == 1) {
+			c->established = true;
+		}
+	}
+	c->window = window;
+	if (seq != c->ack) {
+		c->ack_due = true;
+		return;
+	}
+	if (n > D2S_MW - c->pending) {
+		d2s_mux_close(c, true);
+		return;
+	}
+	if (n) {
+		memcpy(c->input + c->pending, t + th, n);
+		c->pending += n;
+		c->ack += (uint32_t)n;
+		c->ack_due = true;
+	}
+}
+
+static void
+d2s_mux_stream(const uint8_t *p, size_t n)
+{
+	while (n) {
+		size_t take = D2S_MUX_MAX - g_mux_assembled;
+		if (take > n) {
+			take = n;
+		}
+		if (!take) {
+			g_mux_bad++;
+			d2s_mux_reset();
+			return;
+		}
+		memcpy(g_mux_asm + g_mux_assembled, p, take);
+		g_mux_assembled += take;
+		p += take;
+		n -= take;
+		for (;;) {
+			int packet = d2s_mux_frame(g_mux_asm, g_mux_assembled, (int)g_mux_ver);
+			if (packet < 0) {
+				g_mux_bad++;
+				d2s_mux_reset();
+				return;
+			}
+			if (!packet) {
+				break;
+			}
+			d2s_mux_input(g_mux_asm, (size_t)packet);
+			g_mux_pkts++;
+			g_mux_assembled -= (size_t)packet;
+			memmove(g_mux_asm, g_mux_asm + packet, g_mux_assembled);
+		}
+	}
+}
+
+static void
+d2s_mux_poll(struct d2s_mux_conn *c)
+{
+	if (!c->so) {
+		return;
+	}
+	if (c->connecting) {
+		if (!sock_isconnected(c->so)) {
+			int error = 0;
+			int size = sizeof(error);
+			(void)sock_getsockopt(c->so, SOL_SOCKET, SO_ERROR, &error, &size);
+			if (error || mach_absolute_time() > c->deadline) {
+				if (c->port == 62078) {
+					g_lockdown_refused = true;
+				}
+				d2s_mux_close(c, true);
+			}
+			return;
+		}
+		if (d2s_mux_tcp(c, 0x12, NULL, 0)) {
+			c->seq = 1;
+			c->connecting = false;
+			c->synack = true;
+		}
+		return;
+	}
+	if (c->pending) {
+		struct iovec iov = { .iov_base = c->input, .iov_len = c->pending };
+		struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
+		size_t sent = 0;
+		int error = sock_send(c->so, &msg, MSG_DONTWAIT, &sent);
+		if (error && error != EWOULDBLOCK) {
+			d2s_mux_close(c, true);
+			return;
+		}
+		if (sent) {
+			c->pending -= sent;
+			memmove(c->input, c->input + sent, c->pending);
+			c->ack_due = true;
+		}
+	}
+	if (c->ack_due && d2s_mux_tcp(c, 0x10, NULL, 0)) {
+		c->ack_due = false;
+	}
+	uint32_t flight = c->seq - c->una;
+	if (!c->established || flight >= c->window) {
+		return;
+	}
+	bool room;
+	lck_spin_lock(&d2s_mux_lock);
+	room = (g_txhead - g_txtail) < D2S_MQ;
+	lck_spin_unlock(&d2s_mux_lock);
+	if (!room) {
+		return;
+	}
+	uint8_t data[4096];
+	size_t cap = sizeof(data);
+	if (cap > c->window - flight) {
+		cap = c->window - flight;
+	}
+	struct iovec iov = { .iov_base = data, .iov_len = cap };
+	struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
+	size_t received = 0;
+	int error = sock_receive(c->so, &msg, MSG_DONTWAIT, &received);
+	if (error == EWOULDBLOCK) {
+		return;
+	}
+	if (error || !received) {
+		d2s_mux_close(c, true);
+		return;
+	}
+	g_mux_activity++;
+	if (d2s_mux_tcp(c, 0x10, data, received)) {
+		c->seq += (uint32_t)received;
+	} else {
+		d2s_mux_close(c, true);
+	}
+}
+
+static void
+d2s_mux_lockdown_probe(void)
+{
+	if (!g_lockdown_refused) {
+		return;
+	}
+	uint64_t now = mach_absolute_time(), second;
+	if (now < g_lockdown_probe_at) {
+		return;
+	}
+	nanoseconds_to_absolutetime(NSEC_PER_SEC, &second);
+	g_lockdown_probe_at = now + second;
+	socket_t so = NULL;
+	struct sockaddr_in a = {
+		.sin_len = sizeof(a),
+		.sin_family = AF_INET,
+		.sin_port = htons(62078),
+		.sin_addr.s_addr = htonl(0x7f000001u)
+	};
+	if (sock_socket(PF_INET, SOCK_STREAM, 0, NULL, NULL, &so)) {
+		return;
+	}
+	int error = sock_connect(so, (struct sockaddr *)&a, 0);
+	sock_close(so);
+	if (error) {
+		return;
+	}
+	g_lockdown_refused = false;
+	printf("D2S USBMUX: lockdownd ready; requesting one-time USB replug\n");
+	g_ud.want_replug = true;
+	thread_wakeup(&g_ud.sleep_chan);
+}
+
+static void
+d2s_mux_worker(__unused void *arg, __unused wait_result_t result)
+{
+	uint32_t seen = 0, activity = 0, quiet = 0;
+	struct d2s_mux_packet *packet = kalloc_data(sizeof(*packet), Z_WAITOK | Z_ZERO);
+	if (!packet) {
+		return;
+	}
+	for (;;) {
+		bool have = false, up;
+		uint32_t gen;
+		lck_spin_lock(&d2s_mux_lock);
+		gen = g_mux_gen;
+		up = g_mux_link;
+		if (g_mq_rx && g_rxtail != g_rxhead) {
+			memcpy(packet, &g_mq_rx[g_rxtail % D2S_MQ], sizeof(*packet));
+			g_rxtail++;
+			have = true;
+		}
+		lck_spin_unlock(&d2s_mux_lock);
+		if (gen != seen) {
+			d2s_mux_reset();
+			seen = gen;
+			g_mux_wgen = gen;
+			d2s_usbmux_notify(up);
+		}
+		if (up) {
+			if (have) {
+				d2s_mux_stream(packet->bytes, packet->len);
+			}
+			for (unsigned i = 0; i < D2S_MC; i++) {
+				d2s_mux_poll(&g_mc[i]);
+			}
+			d2s_mux_lockdown_probe();
+		}
+		if (have || activity != g_mux_activity) {
+			activity = g_mux_activity;
+			quiet = 0;
+		} else if (quiet < 1000) {
+			quiet++;
+		}
+		if (up && quiet < 50) {
+			delay_for_interval(1, NSEC_PER_MSEC);
+		} else {
+			assert_wait_timeout((event_t)&g_mux_wake, THREAD_UNINT, up ? 20 : 100, NSEC_PER_MSEC);
+			thread_block(THREAD_CONTINUE_NULL);
+		}
+	}
+}
+
+static void
+d2s_usbmux_link(bool up)
+{
+	if (!g_mux_started && up) {
+		g_mq_rx = kalloc_data(sizeof(struct d2s_mux_packet) * D2S_MQ, Z_WAITOK | Z_ZERO);
+		g_mq_tx = kalloc_data(sizeof(struct d2s_mux_packet) * D2S_MQ, Z_WAITOK | Z_ZERO);
+		g_mc = kalloc_data(sizeof(struct d2s_mux_conn) * D2S_MC, Z_WAITOK | Z_ZERO);
+		if (!g_mq_rx || !g_mq_tx || !g_mc) {
+			printf("D2S USBMUX: allocation failed\n");
+			return;
+		}
+		for (unsigned i = 0; i < D2S_MC; i++) {
+			g_mc[i].input = kalloc_data(D2S_MW, Z_WAITOK | Z_ZERO);
+			if (!g_mc[i].input) {
+				printf("D2S USBMUX: conn buffer alloc failed\n");
+				return;
+			}
+		}
+		thread_t th;
+		if (kernel_thread_start(d2s_mux_worker, NULL, &th) != KERN_SUCCESS) {
+			return;
+		}
+		thread_deallocate(th);
+		g_mux_started = true;
+	}
+	lck_spin_lock(&d2s_mux_lock);
+	g_mux_link = up;
+	g_mux_gen++;
+	g_rxtail = g_rxhead;
+	g_txtail = g_txhead;
+	lck_spin_unlock(&d2s_mux_lock);
+	thread_wakeup(&g_mux_wake);
+	if (ml_get_interrupts_enabled()) {
+		printf("D2S USBMUX: cable %s (pkts %llu, conns %llu, bad %llu)\n",
+		    up ? "configured" : "disconnected", g_mux_pkts, g_mux_conns, g_mux_bad);
+	}
+}
 
 static void
 ud_sync(uint32_t off __unused, uint32_t len __unused)
@@ -522,7 +1132,29 @@ ud_start_trb(unsigned ep, uint32_t trb, uint32_t buf, uint32_t len, uint32_t ctl
 		ud_sync(buf, len);
 	}
 	uint64_t tpa = g_ud.dma_pa + trb;
-	g_ud.start_rc = ud_epcmd(ep, DEPCMD_STARTTRANSFER, (uint32_t)(tpa >> 32), (uint32_t)tpa, 0);
+	int rc = ud_epcmd(ep, DEPCMD_STARTTRANSFER, (uint32_t)(tpa >> 32), (uint32_t)tpa, 0);
+	g_ud.start_rc = rc;
+	if (ep < 4) {
+		if (rc == 0) {
+			g_ud.ep[ep].active = true;
+			g_ud.ep[ep].rsc = DEPCMD_RSC_IDX(g_ud.ep_fail_val);
+			g_ud.ep[ep].len = len;
+		} else {
+			g_ud.ep[ep].active = false;
+		}
+	}
+}
+
+static void
+ud_end_xfer(unsigned ep)
+{
+	if (ep >= 4 || !g_ud.ep[ep].active) {
+		return;
+	}
+	(void)ud_epcmd(ep, DEPCMD_ENDTRANSFER | DEPCMD_HIPRI_FORCERM | DEPCMD_PARAM(g_ud.ep[ep].rsc),
+	    0, 0, 0);
+	delay(100);
+	g_ud.ep[ep].active = false;
 }
 
 static void
@@ -538,18 +1170,36 @@ ud_start_setup(void)
 	ud_start_ep0(0, UD_SETUP, 8, TRBCTL_SETUP);
 }
 
+/* Apple Inc. iPhone (0x05AC:0x12A8) USB multiplexor descriptors */
 static const uint8_t d2s_dev_desc[18] = {
 	18, 1, 0x00, 0x02, 0x00, 0x00, 0x00, 64,
-	0x09, 0x12, 0x50, 0xd2, 0x00, 0x01, 1, 2, 3, 1, /* VID 0x1209 PID 0xd250 */
+	0xac, 0x05, 0xa8, 0x12, 0x00, 0x01, 1, 2, 3, 1,
 };
 
-static const uint8_t d2s_cfg_desc[18] = {
-	9, 2, 18, 0, 1, 1, 0, 0x80, 250,
-	9, 4, 0, 0, 0, 0xff, 0x00, 0x00, 0,
+static const uint8_t d2s_qual_desc[10] = {
+	10, 6, 0x00, 0x02, 0x00, 0x00, 0x00, 64, 1, 0,
 };
+
+static uint32_t
+ud_cfg_desc(uint8_t type, bool high_speed, uint8_t *out)
+{
+	uint16_t mps = high_speed ? 512u : 64u;
+	const uint8_t d[32] = {
+		9, type, 32, 0, 1, 1, 0, 0xc0, 250,
+		9, 4, 0, 0, 2, 0xff, 0xfe, 0x02, 4,
+		7, 5, 0x01, 0x02, (uint8_t)(mps & 0xff), (uint8_t)(mps >> 8), 0,
+		7, 5, 0x81, 0x02, (uint8_t)(mps & 0xff), (uint8_t)(mps >> 8), 0,
+	};
+	memcpy(out, d, sizeof(d));
+	return sizeof(d);
+}
 
 static const char *const d2s_usb_strings[] = {
-	NULL, "Samsung/d2s", "Galaxy Note 10+ (iOS)", "D2S0001",
+	NULL,
+	"Apple Inc.",
+	"iPhone",
+	"003d2f7d5def671470092646d0ee748c7052285d",
+	"Apple USB Multiplexor",
 };
 
 static uint32_t
@@ -574,13 +1224,84 @@ ud_string(unsigned idx, uint8_t *out)
 }
 
 static void
+ud_bulk_down(void)
+{
+	if (g_dwc3) {
+		ud_end_xfer(PEP_MUX_OUT);
+		ud_end_xfer(PEP_MUX_IN);
+		pr_wr(g_dwc3, DWC_DALEPENA,
+		    pr_rd(g_dwc3, DWC_DALEPENA) & ~((1u << PEP_MUX_OUT) | (1u << PEP_MUX_IN)));
+	}
+	g_ud.ep[PEP_MUX_OUT].active = false;
+	g_ud.ep[PEP_MUX_IN].active = false;
+	g_ud.mux_zlp = false;
+	g_ud.mux_rx_pending = 0;
+	d2s_usbmux_link(false);
+}
+
+static void
+ud_bulk_up(void)
+{
+	uint32_t mps = (g_ud.speed == 0) ? 512u : 64u;
+	if (ud_epcmd(PEP_MUX_OUT, DEPCMD_SETEPCONFIG,
+	    (2u << 1) | (mps << 3), (1u << 8) | (1u << 9) | (PEP_MUX_OUT << 25), 0) ||
+	    ud_epcmd(PEP_MUX_IN, DEPCMD_SETEPCONFIG,
+	    (2u << 1) | (mps << 3) | (1u << 17), (1u << 8) | (1u << 9) | (PEP_MUX_IN << 25), 0)) {
+		printf("D2S USBMUX: bulk ep config failed (v=%#x)\n", g_ud.ep_fail_val);
+		return;
+	}
+	pr_wr(g_dwc3, DWC_DALEPENA,
+	    pr_rd(g_dwc3, DWC_DALEPENA) | (1u << PEP_MUX_OUT) | (1u << PEP_MUX_IN));
+	g_ud.mux_zlp = false;
+	g_ud.mux_rx_pending = 0;
+	d2s_usbmux_link(true);
+	ud_start_trb(PEP_MUX_OUT, UD_TRB_MUX_OUT, UD_MUX_OUT, UD_MUX_BUF, TRBCTL_NORMAL);
+}
+
+static void
+ud_pump_mux(void)
+{
+	if (!g_ud.run || !g_ud.configured || !g_dwc3 || !g_ud.dma) {
+		return;
+	}
+	uint32_t mps = (g_ud.speed == 0) ? 512u : 64u;
+	if (g_ud.mux_rx_pending > 0) {
+		if (d2s_usbmux_rx((const uint8_t *)(g_ud.dma + UD_MUX_OUT), g_ud.mux_rx_pending)) {
+			g_ud.mux_rx_bytes += g_ud.mux_rx_pending;
+			g_ud.mux_rx_pending = 0;
+			if (!g_ud.ep[PEP_MUX_OUT].active && !(g_ud.mux_halted & 1u)) {
+				ud_start_trb(PEP_MUX_OUT, UD_TRB_MUX_OUT, UD_MUX_OUT, UD_MUX_BUF, TRBCTL_NORMAL);
+			}
+		}
+	} else if (!g_ud.ep[PEP_MUX_OUT].active && !(g_ud.mux_halted & 1u)) {
+		ud_start_trb(PEP_MUX_OUT, UD_TRB_MUX_OUT, UD_MUX_OUT, UD_MUX_BUF, TRBCTL_NORMAL);
+	}
+	if (g_ud.ep[PEP_MUX_IN].active || (g_ud.mux_halted & 2u)) {
+		return;
+	}
+	if (g_ud.mux_zlp) {
+		g_ud.mux_zlp = false;
+		ud_start_trb(PEP_MUX_IN, UD_TRB_MUX_IN, UD_MUX_IN, 0, TRBCTL_NORMAL);
+		return;
+	}
+	size_t n = d2s_usbmux_tx((uint8_t *)(g_ud.dma + UD_MUX_IN), UD_MUX_BUF);
+	if (n > 0) {
+		g_ud.mux_tx_bytes += n;
+		g_ud.mux_zlp = (n % mps) == 0;
+		ud_start_trb(PEP_MUX_IN, UD_TRB_MUX_IN, UD_MUX_IN, (uint32_t)n, TRBCTL_NORMAL);
+	}
+}
+
+static void
 ud_setup(void)
 {
 	g_ud.setups++;
 	const uint8_t *st = (const uint8_t *)(g_ud.dma + UD_SETUP);
 	uint8_t *data = (uint8_t *)(g_ud.dma + UD_DATA);
 	uint8_t type = st[0], req = st[1];
+	uint8_t recipient = type & 0x1fu;
 	uint16_t value = (uint16_t)(st[2] | (st[3] << 8));
+	uint16_t index = (uint16_t)(st[4] | (st[5] << 8));
 	uint16_t length = (uint16_t)(st[6] | (st[7] << 8));
 	uint32_t n = 0;
 	bool ok = true;
@@ -589,23 +1310,100 @@ ud_setup(void)
 	if ((type & 0x60u) != 0) {
 		ok = false;
 	} else if (req == 6) {
-		switch (value >> 8) {
+		uint8_t dtype = (uint8_t)(value >> 8);
+		bool hs = (g_ud.speed == 0);
+		switch (dtype) {
 		case 1: memcpy(data, d2s_dev_desc, sizeof(d2s_dev_desc)); n = sizeof(d2s_dev_desc); break;
-		case 2: memcpy(data, d2s_cfg_desc, sizeof(d2s_cfg_desc)); n = sizeof(d2s_cfg_desc); break;
+		case 2: n = ud_cfg_desc(2, hs, data); break;
 		case 3: n = ud_string(value & 0xffu, data); ok = n != 0; break;
+		case 6: memcpy(data, d2s_qual_desc, sizeof(d2s_qual_desc)); n = sizeof(d2s_qual_desc); break;
+		case 7: n = ud_cfg_desc(7, !hs, data); break;
 		default: ok = false; break;
 		}
 	} else if (req == 5) {
-		uint32_t dcfg = pr_rd(g_dwc3, DWC_DCFG) & ~(0x7fu << 3);
-		g_ud.addr = value & 0x7fu;
-		pr_wr(g_dwc3, DWC_DCFG, dcfg | (g_ud.addr << 3));
+		if (!g_ud.data_in && recipient == 0 && length == 0 && index == 0 && value <= 127) {
+			uint32_t dcfg = pr_rd(g_dwc3, DWC_DCFG) & ~(0x7fu << 3);
+			g_ud.addr = value & 0x7fu;
+			pr_wr(g_dwc3, DWC_DCFG, dcfg | (g_ud.addr << 3));
+		} else {
+			ok = false;
+		}
 	} else if (req == 9) {
-		g_ud.configured = (value == 1);
+		if (!g_ud.data_in && recipient == 0 && length == 0 && value <= 1 && g_ud.addr != 0) {
+			g_ud.mux_halted = 0;
+			if (value == 1) {
+				g_ud.configured = true;
+				ud_bulk_up();
+			} else {
+				g_ud.configured = false;
+				ud_bulk_down();
+			}
+		} else {
+			ok = false;
+		}
 	} else if (req == 8) {
-		data[0] = g_ud.configured ? 1 : 0; n = 1;
+		if (g_ud.data_in && recipient == 0 && length >= 1) {
+			data[0] = g_ud.configured ? 1 : 0;
+			n = 1;
+		} else {
+			ok = false;
+		}
+	} else if (req == 10) {
+		if (g_ud.data_in && recipient == 1 && g_ud.configured && index == 0 && length >= 1) {
+			data[0] = 0;
+			n = 1;
+		} else {
+			ok = false;
+		}
+	} else if (req == 11) {
+		if (!g_ud.data_in && recipient == 1 && g_ud.configured && index == 0 && value == 0 && length == 0) {
+			ok = true;
+		} else {
+			ok = false;
+		}
 	} else if (req == 0) {
-		data[0] = 0; data[1] = 0; n = 2;
+		if (!g_ud.data_in || length < 2 || value != 0) {
+			ok = false;
+		} else if (recipient == 0) {
+			data[0] = 1; data[1] = 0; n = 2; /* self-powered */
+		} else if (recipient == 1) {
+			data[0] = 0; data[1] = 0; n = 2;
+		} else if (recipient == 2) {
+			uint8_t halted = 0;
+			if (index == 0x01) halted = (g_ud.mux_halted & 1u) ? 1 : 0;
+			else if (index == 0x81) halted = (g_ud.mux_halted & 2u) ? 1 : 0;
+			else if ((index & 0x7fu) != 0) ok = false;
+			data[0] = halted; data[1] = 0; n = 2;
+		} else {
+			ok = false;
+		}
 	} else if (req == 1 || req == 3) {
+		if (g_ud.data_in || length != 0) {
+			ok = false;
+		} else if (recipient == 0 && value == 1) {
+			ok = true;
+		} else if (recipient == 2 && value == 0) {
+			if ((index & 0x7fu) == 0) {
+				ok = true;
+			} else if (g_ud.configured && (index == 0x01 || index == 0x81)) {
+				unsigned pep = (index == 0x01) ? PEP_MUX_OUT : PEP_MUX_IN;
+				uint8_t bit = (index == 0x01) ? 1u : 2u;
+				if (req == 1) {
+					(void)ud_epcmd(pep, DEPCMD_CLEARSTALL, 0, 0, 0);
+					g_ud.mux_halted &= (uint8_t)~bit;
+					if (pep == PEP_MUX_OUT && !g_ud.ep[PEP_MUX_OUT].active && g_ud.mux_rx_pending == 0) {
+						ud_start_trb(PEP_MUX_OUT, UD_TRB_MUX_OUT, UD_MUX_OUT, UD_MUX_BUF, TRBCTL_NORMAL);
+					}
+				} else {
+					(void)ud_epcmd(pep, DEPCMD_SETSTALL, 0, 0, 0);
+					g_ud.mux_halted |= bit;
+				}
+			} else {
+				ok = false;
+			}
+		} else {
+			ok = false;
+		}
 	} else {
 		ok = false;
 	}
@@ -633,11 +1431,21 @@ ud_event(uint32_t ev)
 	g_ud.last_ev = ev;
 	if (ev & 1u) {
 		uint32_t type = (ev >> 8) & 0xfu;
-		if (type == 1) {
+		if (type == 0) {
+			/* DISCONNECT */
+			ud_bulk_down();
+			g_ud.configured = false;
+		} else if (type == 1) {
+			/* RESET */
+			ud_bulk_down();
+			(void)ud_epcmd(PEP_MUX_OUT, DEPCMD_CLEARSTALL, 0, 0, 0);
+			(void)ud_epcmd(PEP_MUX_IN, DEPCMD_CLEARSTALL, 0, 0, 0);
 			g_ud.addr = 0;
 			g_ud.configured = false;
+			g_ud.mux_halted = 0;
 			pr_wr(g_dwc3, DWC_DCFG, pr_rd(g_dwc3, DWC_DCFG) & ~(0x7fu << 3));
 		} else if (type == 2) {
+			/* CONNECT_DONE */
 			g_ud.speed = pr_rd(g_dwc3, DWC_DSTS) & 7u;
 			(void)ud_epcmd(0, DEPCMD_SETEPCONFIG, (0u << 1) | (64u << 3) | (2u << 30),
 			    (1u << 8) | (1u << 10) | (0u << 25), 0);
@@ -649,6 +1457,24 @@ ud_event(uint32_t ev)
 	unsigned ep = (ev >> 1) & 0x1fu;
 	unsigned type = (ev >> 6) & 0xfu;
 	unsigned status = (ev >> 12) & 0xfu;
+	if (ep == PEP_MUX_OUT || ep == PEP_MUX_IN) {
+		if (type == 1) {
+			uint32_t trb_off = (ep == PEP_MUX_OUT) ? UD_TRB_MUX_OUT : UD_TRB_MUX_IN;
+			volatile uint32_t *t = (volatile uint32_t *)(g_ud.dma + trb_off);
+			ud_sync(trb_off, 16);
+			uint32_t left = t[2] & 0x00ffffffu;
+			uint32_t done = g_ud.ep[ep].len > left ? g_ud.ep[ep].len - left : 0;
+			g_ud.ep[ep].active = false;
+			if (ep == PEP_MUX_OUT) {
+				if (done > 0) {
+					ud_sync(UD_MUX_OUT, done);
+					g_ud.mux_rx_pending = done;
+				}
+			}
+			ud_pump_mux();
+		}
+		return;
+	}
 	if (ep > 1) return;
 	if (type == 1) {
 		switch (g_ud.state) {
@@ -676,11 +1502,29 @@ ud_event(uint32_t ev)
 	}
 }
 
+static int usb_gadget_start(bool init_phy);
+
 static void
 ud_poll_thread(void *arg __unused, wait_result_t wr __unused)
 {
 	unsigned quiet = 0;
 	for (;;) {
+		if (g_ud.want_replug) {
+			g_ud.want_replug = false;
+			lck_mtx_lock(&periph_lock);
+			g_ud.run = false;
+			ud_bulk_down();
+			if (g_dwc3) {
+				pr_wr(g_dwc3, DWC_DCTL, pr_rd(g_dwc3, DWC_DCTL) & ~DCTL_RUN_STOP);
+			}
+			lck_mtx_unlock(&periph_lock);
+			ud_sleep_ms(250);
+			lck_mtx_lock(&periph_lock);
+			(void)usb_gadget_start(false);
+			lck_mtx_unlock(&periph_lock);
+			quiet = 0;
+			continue;
+		}
 		if (!g_ud.run || !g_dwc3 || !g_ud.dma) {
 			ud_sleep_ms(50);
 			continue;
@@ -699,6 +1543,12 @@ ud_poll_thread(void *arg __unused, wait_result_t wr __unused)
 			}
 		} else if (quiet < 250) {
 			quiet++;
+		}
+		if (g_ud.configured) {
+			ud_pump_mux();
+			if (g_ud.ep[PEP_MUX_IN].active || g_ud.mux_rx_pending > 0) {
+				quiet = 0;
+			}
 		}
 		ud_sleep_ms(quiet < 50 ? 2 : 20);
 	}
@@ -741,20 +1591,17 @@ usb_phy_power_on(void)
 		pr_wr(g_usbphy, 0x04u, pr_rd(g_usbphy, 0x04u) | 0x00f0u);
 		pr_wr(g_usbphy, 0x50u, pr_rd(g_usbphy, 0x50u) | 0x0030u);
 		pr_wr(g_usbphy, 0x54u, pr_rd(g_usbphy, 0x54u) | 0x3000u);
-		/* HSP_TUNE (0x58): beyond2lte hs_tune (tx_vref=0xc, tx_res=3, tx_pre_emp=3, rx_sqrx=3, compdis=7) */
-		pr_wr(g_usbphy, 0x58u, (pr_rd(g_usbphy, 0x58u) & ~0xf06c0707u) | 0xc06c0307u);
-		/* HSP_TEST (0x5c): clear BIT(24) HSP_TEST_SIDDQ to power on HS PHY */
+		/* HSP_TEST (0x5c): clear BIT(24) HSP_TEST_SIDDQ to power on HS PHY; preserve sboot HSP_TUNE (0x58) */
 		pr_wr(g_usbphy, 0x5cu, pr_rd(g_usbphy, 0x5cu) & ~(1u << 24));
 		delay(10);
 
-		/* Release PHY20/PHY30/PORT resets in CLKRST (0x20) + clear legacy 0x30 reset */
+		/* Release PHY20/PHY30/PORT resets in CLKRST (0x20); preserve sboot phy[0x30] */
 		pr_wr(g_usbphy, 0x20u, (pr_rd(g_usbphy, 0x20u) & ~0x200au) | 0x1004u);
-		pr_wr(g_usbphy, 0x30u, 0u);
 		delay(75);
 
-		/* Force PIPE3 idle (HS-only), PMA low-power, OCD port selects */
+		/* Force PIPE3 idle (HS-only), PMA low-power (preserve bit 8), OCD port selects */
 		pr_wr(g_usbphy, 0x04u, (pr_rd(g_usbphy, 0x04u) & ~(1u << 17)) | (1u << 16) | (1u << 18));
-		pr_wr(g_usbphy, 0x48u, (pr_rd(g_usbphy, 0x48u) & ~0x100u) | 0x0010u);
+		pr_wr(g_usbphy, 0x48u, pr_rd(g_usbphy, 0x48u) | 0x0010u);
 		pr_wr(g_usbphy, 0x08u, pr_rd(g_usbphy, 0x08u) | 0x000cu);
 		delay(1000);
 	}
@@ -800,6 +1647,7 @@ usb_gadget_start(bool init_phy)
 	}
 
 	g_ud.run = false;
+	ud_bulk_down();
 	pr_wr(g_dwc3, DWC_DCTL, DCTL_CSFTRST);
 	int i;
 	for (i = 0; i < 500 && (pr_rd(g_dwc3, DWC_DCTL) & DCTL_CSFTRST); i++) {
@@ -814,16 +1662,15 @@ usb_gadget_start(bool init_phy)
 	g_ud.setups = 0;
 	g_ud.addr = 0;
 	g_ud.configured = false;
+	g_ud.mux_halted = 0;
+	memset(g_ud.ep, 0, sizeof(g_ud.ep));
 	memset(g_ud.ev_log, 0, sizeof(g_ud.ev_log));
 
-	/* 16-bit UTMI (PHYIF_16 | USBTRDTIM=5), SUSPHY for unused SS PIPE3, 240 MHz GFLADJ */
+	/* 8-bit UTMI (PHYIF=0 | USBTRDTIM=9), SUSPHY for unused SS PIPE3; preserve sboot GFLADJ (0x0a87f020) */
 	pr_wr(g_dwc3, DWC_GUSB2PHYCFG,
-	    (pr_rd(g_dwc3, DWC_GUSB2PHYCFG) & ~((1u << 30) | (1u << 8) | (1u << 6) | (1u << 4) | (0xfu << 10))) |
-	    (1u << 3) | (5u << 10));
+	    (pr_rd(g_dwc3, DWC_GUSB2PHYCFG) & ~((1u << 30) | (1u << 8) | (1u << 6) | (1u << 4) | (1u << 3) | (0xfu << 10))) |
+	    (9u << 10));
 	pr_wr(g_dwc3, DWC_GUSB3PIPECTL, pr_rd(g_dwc3, DWC_GUSB3PIPECTL) | (1u << 17));
-	pr_wr(g_dwc3, DWC_GFLADJ,
-	    (pr_rd(g_dwc3, DWC_GFLADJ) & ~(0x3fu | (1u << 7) | (0x3fffu << 8) | (1u << 23) | (0x7fu << 24))) |
-	    0x20u | (1u << 7) | (1u << 23) | (0xcu << 24));
 	pr_wr(g_dwc3, DWC_GCTL,
 	    (pr_rd(g_dwc3, DWC_GCTL) & ~((3u << 12) | (3u << 4))) |
 	    (2u << 12) | (1u << 10));
@@ -845,6 +1692,8 @@ usb_gadget_start(bool init_phy)
 	if (ud_epcmd(0, DEPCMD_DEPSTARTCFG, 0, 0, 0) || (++g_ud.ep_fail_step, 0) ||
 	    ud_epcmd(0, DEPCMD_SETTRANSFRESOURCE, 1, 0, 0) || (++g_ud.ep_fail_step, 0) ||
 	    ud_epcmd(1, DEPCMD_SETTRANSFRESOURCE, 1, 0, 0) || (++g_ud.ep_fail_step, 0) ||
+	    ud_epcmd(PEP_MUX_OUT, DEPCMD_SETTRANSFRESOURCE, 1, 0, 0) || (++g_ud.ep_fail_step, 0) ||
+	    ud_epcmd(PEP_MUX_IN, DEPCMD_SETTRANSFRESOURCE, 1, 0, 0) || (++g_ud.ep_fail_step, 0) ||
 	    ud_epcmd(0, DEPCMD_SETEPCONFIG, (0u << 1) | (64u << 3), (1u << 8) | (1u << 10) | (0u << 25), 0) || (++g_ud.ep_fail_step, 0) ||
 	    ud_epcmd(1, DEPCMD_SETEPCONFIG, (0u << 1) | (64u << 3), (1u << 8) | (1u << 10) | (1u << 25), 0)) {
 		snprintf(g_ud.status, sizeof(g_ud.status), "ep0_fail(s=%u v=%#x)",
@@ -912,12 +1761,15 @@ sysctl_d2s_usb_stat SYSCTL_HANDLER_ARGS
 			snprintf(buf + pos, sizeof(buf) - (size_t)pos,
 			    " dwc3(id=%#x gctl=%#x gsts=%#x u2cfg=%#x u3ctl=%#x dcfg=%#x dctl=%#x dsts=%#x) "
 			    "gadget(%s ev=%u su=%u sr=%d last=%#x spd=%u addr=%u cfg=%d u2=%#x->%#x) "
+			    "mux(ver=%u pkts=%llu conns=%llu bad=%llu tx=%llu rx=%llu pend=%u ref=%d) "
 			    "evlog=(%x,%x,%x,%x,%x,%x) trb=(%x,%x) st=(%x,%x)",
 			    pr_rd(g_dwc3, DWC_GSNPSID), pr_rd(g_dwc3, DWC_GCTL), pr_rd(g_dwc3, DWC_GSTS),
 			    pr_rd(g_dwc3, DWC_GUSB2PHYCFG), pr_rd(g_dwc3, DWC_GUSB3PIPECTL),
 			    pr_rd(g_dwc3, DWC_DCFG), pr_rd(g_dwc3, DWC_DCTL), pr_rd(g_dwc3, DWC_DSTS),
 			    g_ud.status, g_ud.events, g_ud.setups, g_ud.start_rc, g_ud.last_ev, g_ud.speed, g_ud.addr,
 			    g_ud.configured ? 1 : 0, g_ud.u2_before, g_ud.u2_after,
+			    g_mux_ver, g_mux_pkts, g_mux_conns, g_mux_bad,
+			    g_ud.mux_tx_bytes, g_ud.mux_rx_bytes, g_ud.mux_rx_pending, g_lockdown_refused ? 1 : 0,
 			    g_ud.ev_log[0], g_ud.ev_log[1], g_ud.ev_log[2],
 			    g_ud.ev_log[3], g_ud.ev_log[4], g_ud.ev_log[5],
 			    trb2, trb3, st0, st1);
@@ -1099,8 +1951,14 @@ sysctl_d2s_usb_cmd SYSCTL_HANDLER_ARGS
 		}
 	} else if (strcmp(cmd, "stop") == 0) {
 		g_ud.run = false;
+		ud_bulk_down();
 		if (g_dwc3) pr_wr(g_dwc3, DWC_DCTL, pr_rd(g_dwc3, DWC_DCTL) & ~DCTL_RUN_STOP);
 		snprintf(g_ud.status, sizeof(g_ud.status), "stopped");
+		err = 0;
+	} else if (strcmp(cmd, "replug") == 0) {
+		g_ud.want_replug = true;
+		thread_wakeup(&g_ud.sleep_chan);
+		snprintf(g_ud.status, sizeof(g_ud.status), "replugging");
 		err = 0;
 	} else {
 		err = EINVAL;
@@ -1108,6 +1966,56 @@ sysctl_d2s_usb_cmd SYSCTL_HANDLER_ARGS
 	lck_mtx_unlock(&periph_lock);
 	return err;
 }
+
+static bool sd_ready, sd_hc, sd_dev_made;
+static int sd_do_init(void);
+static void sd_register_devnode(void);
+
+static void
+d2s_usb_autostart_thread(void *arg __unused, wait_result_t wr __unused)
+{
+	int chan = 0;
+	uint64_t deadline;
+	clock_interval_to_deadline(2000, NSEC_PER_MSEC, &deadline);
+	(void)assert_wait_deadline(&chan, THREAD_UNINT, deadline);
+	thread_block(THREAD_CONTINUE_NULL);
+	lck_mtx_lock(&periph_lock);
+	if (!g_ud.run) {
+		int rc = usb_gadget_start(true);
+		printf("D2S USB: autostart rc=%d (%s)\n", rc, g_ud.status);
+	}
+	lck_mtx_unlock(&periph_lock);
+
+	/* Wait for devfs and IOResources before registering /dev/disk9* and IOMedia. */
+	for (unsigned attempt = 0; attempt < 6; attempt++) {
+		clock_interval_to_deadline(attempt == 0 ? 8000 : 5000, NSEC_PER_MSEC, &deadline);
+		(void)assert_wait_deadline(&chan, THREAD_UNINT, deadline);
+		thread_block(THREAD_CONTINUE_NULL);
+		lck_mtx_lock(&periph_lock);
+		if (!sd_ready) {
+			int sdrc = sd_do_init();
+			printf("D2S SD: autostart attempt %u rc=%d dev=%d\n", attempt, sdrc, sd_dev_made ? 1 : 0);
+		} else if (!sd_dev_made) {
+			sd_register_devnode();
+			printf("D2S SD: register retry %u dev=%d\n", attempt, sd_dev_made ? 1 : 0);
+		}
+		bool done = sd_dev_made;
+		lck_mtx_unlock(&periph_lock);
+		if (done) {
+			break;
+		}
+	}
+}
+
+static void
+d2s_usb_autostart(void)
+{
+	thread_t th;
+	if (kernel_thread_start(d2s_usb_autostart_thread, NULL, &th) == KERN_SUCCESS) {
+		thread_deallocate(th);
+	}
+}
+STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, d2s_usb_autostart);
 
 /* ---- S2MPS19 ACPM IPC Client (channel 2, same protocol as shim/d2s/s2mps19.c) ---- */
 
@@ -1272,8 +2180,9 @@ acpm_pmic_write(uint8_t reg, uint8_t val)
 
 static vm_offset_t g_pin_alive, g_pin_fsys0, g_dwmmc2;
 static char sd_last[512] = "uninitialized (write 'init' to kern.d2s_sd_cmd)";
-static bool sd_ready, sd_hc, sd_dev_made;
-static uint64_t sd_nsectors;
+static uint64_t sd_nsectors, sd_p1_start, sd_p1_len;
+static unsigned sd_p1_type;
+static int sd_major = -1;
 static uint32_t sd_data_off = 0x200u, sd_fifo_unit = 8u;
 static LCK_GRP_DECLARE(sd_io_grp, "d2s_sd");
 static LCK_MTX_DECLARE(sd_io_lock, &sd_io_grp);
@@ -1335,12 +2244,21 @@ d2s_sd_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unu
 }
 
 static int
-d2s_sd_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+d2s_sd_read(dev_t dev, struct uio *uio, __unused int ioflag)
 {
 	if (!sd_ready) return ENXIO;
+	int part = minor(dev);
+	uint64_t base_lba = 0, part_sectors = sd_nsectors;
+	if (part == 1) {
+		if (!sd_p1_len) return ENXIO;
+		base_lba = sd_p1_start;
+		part_sectors = sd_p1_len;
+	} else if (part != 0) {
+		return ENXIO;
+	}
 	off_t off = uio_offset(uio);
 	if (off < 0) return EINVAL;
-	uint64_t total_bytes = sd_nsectors * 512ULL;
+	uint64_t total_bytes = part_sectors * 512ULL;
 	if ((uint64_t)off >= total_bytes) return 0;
 
 	uint8_t sec[512];
@@ -1348,7 +2266,7 @@ d2s_sd_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	lck_mtx_lock(&sd_io_lock);
 	while (uio_resid(uio) > 0 && (uint64_t)uio_offset(uio) < total_bytes) {
 		uint64_t cur = (uint64_t)uio_offset(uio);
-		uint32_t lba = (uint32_t)(cur / 512ULL);
+		uint32_t lba = (uint32_t)(base_lba + (cur / 512ULL));
 		uint32_t in_sec = (uint32_t)(cur % 512ULL);
 		size_t chunk = 512u - in_sec;
 		if ((user_ssize_t)chunk > uio_resid(uio)) {
@@ -1365,30 +2283,63 @@ d2s_sd_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	return error;
 }
 
+static int
+d2s_sd_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused struct proc *p)
+{
+	if (!sd_ready) return ENXIO;
+	int part = minor(dev);
+	uint64_t blocks = (part == 1) ? sd_p1_len : (part == 0 ? sd_nsectors : 0);
+	if (blocks == 0) return ENXIO;
+	switch (cmd) {
+	case DKIOCGETBLOCKSIZE:
+		*(uint32_t *)data = 512u;
+		return 0;
+	case DKIOCGETBLOCKCOUNT:
+		*(uint64_t *)data = blocks;
+		return 0;
+	case DKIOCISWRITABLE:
+		*(uint32_t *)data = 0u;
+		return 0;
+	case DKIOCGETMAXBLOCKCOUNTREAD:
+		*(uint64_t *)data = 128ULL;
+		return 0;
+	default:
+		return ENOTTY;
+	}
+}
+
 static const struct cdevsw d2s_sd_cdevsw = {
 	.d_open = d2s_sd_open,
 	.d_close = d2s_sd_close,
 	.d_read = d2s_sd_read,
 	.d_write = eno_rdwrt,
-	.d_ioctl = eno_ioctl,
+	.d_ioctl = d2s_sd_ioctl,
 	.d_stop = eno_stop,
 	.d_reset = eno_reset,
 	.d_select = eno_select,
 	.d_mmap = eno_mmap,
 	.d_strategy = eno_strat,
-	.d_type = 0,
+	.d_type = D_DISK,
 };
 
 static void
 sd_register_devnode(void)
 {
 	if (sd_dev_made) return;
-	int major = cdevsw_add(-1, &d2s_sd_cdevsw);
-	if (major >= 0 && devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0644,
+	sd_major = cdevsw_add(-1, &d2s_sd_cdevsw);
+	if (sd_major >= 0 && devfs_make_node(makedev(sd_major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0644,
 	    "d2ssd0") != NULL) {
+		(void)devfs_make_node(makedev(sd_major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0644, "disk9");
+		(void)devfs_make_node(makedev(sd_major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0644, "rdisk9");
+		if (sd_p1_len > 0) {
+			(void)devfs_make_node(makedev(sd_major, 1), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0644, "disk9s1");
+			(void)devfs_make_node(makedev(sd_major, 1), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0644, "rdisk9s1");
+			(void)d2s_sdmedia_publish(9u, sd_major, sd_nsectors, sd_p1_start, sd_p1_len, sd_p1_type, 0);
+		}
 		sd_dev_made = true;
-		printf("D2S SD: /dev/d2ssd0 ready (%llu sectors, %llu MiB)\n",
-		    sd_nsectors, (sd_nsectors * 512ULL) >> 20);
+		strlcat(sd_last, " [dev=1]", sizeof(sd_last));
+		printf("D2S SD: /dev/d2ssd0 + disk9 (%llu MiB), p1(type=%#x start=%llu len=%llu)\n",
+		    (sd_nsectors * 512ULL) >> 20, sd_p1_type, sd_p1_start, sd_p1_len);
 	}
 }
 
@@ -1579,6 +2530,19 @@ sd_do_init(void)
 	uint8_t sec0[512] = {0};
 	bool r0_ok = sd_read_sector(0, sec0);
 	if (r0_ok && sd_nsectors > 0) {
+		if (sec0[510] == 0x55 && sec0[511] == 0xaa) {
+			const uint8_t *e = sec0 + 0x1be;
+			unsigned ptype = e[4];
+			uint32_t lba_start = (uint32_t)e[8] | ((uint32_t)e[9] << 8) |
+			    ((uint32_t)e[10] << 16) | ((uint32_t)e[11] << 24);
+			uint32_t lba_len = (uint32_t)e[12] | ((uint32_t)e[13] << 8) |
+			    ((uint32_t)e[14] << 16) | ((uint32_t)e[15] << 24);
+			if (ptype != 0 && lba_len > 0 && (uint64_t)lba_start + lba_len <= sd_nsectors) {
+				sd_p1_type = ptype;
+				sd_p1_start = lba_start;
+				sd_p1_len = lba_len;
+			}
+		}
 		sd_ready = true;
 		sd_register_devnode();
 	}

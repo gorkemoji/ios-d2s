@@ -17,6 +17,13 @@ def main():
     # mach_msg callers such as Settings -> General -> iPhone Storage forever).
     ld.pop("/System/Library/LaunchDaemons/com.apple.fairplayd.H2.plist", None)
     ld.pop("/System/Library/LaunchDaemons/com.apple.fairplaydeviceidentityd.plist", None)
+    # Remove WirelessRadioManager (stalls Wi-Fi UI / waits on absent baseband QMI),
+    # real CommCenter daemons (replaced by com.d2s.commcenter), and dasd (infinite
+    # backwards timeline loop pegs coreduetd/biomed at ~105% CPU and overheats).
+    ld.pop("/System/Library/LaunchDaemons/com.apple.WirelessRadioManager.plist", None)
+    ld.pop("/System/Library/LaunchDaemons/com.apple.dasd.plist", None)
+    ld.pop("/System/Library/LaunchDaemons/com.apple.CommCenter.plist", None)
+    ld.pop("/System/Library/LaunchDaemons/com.apple.CommCenter-noncellular.plist", None)
     cc_key = "/System/Library/LaunchDaemons/com.d2s.commcenter.plist"
     ld[cc_key] = {
         "Label": "com.d2s.commcenter",
@@ -27,6 +34,12 @@ def main():
             "com.apple.commcenter.cupolicy.xpc": True,
             "com.apple.commcenter.atcs.xpc": True,
             "com.apple.commcenter.ari.rt.xpc": True,
+            "com.apple.CellularPlanDaemon.xpc": True,
+            "com.apple.aps.CommCenter": True,
+            "com.apple.basebandd.xpc": True,
+            "com.apple.commcenter.carrierspace.xpc": True,
+            "com.apple.commcenter.mobile-helper-cbupdateservice": True,
+            "com.apple.ipTelephony": True,
         },
         "POSIXSpawnType": "Interactive",
         "RunAtLoad": True,

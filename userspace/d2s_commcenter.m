@@ -126,6 +126,12 @@ int main(void) {
         start_raw_xpc_listener("com.apple.commcenter.cupolicy.xpc");
         start_raw_xpc_listener("com.apple.commcenter.atcs.xpc");
         start_raw_xpc_listener("com.apple.commcenter.ari.rt.xpc");
+        start_raw_xpc_listener("com.apple.CellularPlanDaemon.xpc");
+        start_raw_xpc_listener("com.apple.aps.CommCenter");
+        start_raw_xpc_listener("com.apple.basebandd.xpc");
+        start_raw_xpc_listener("com.apple.commcenter.carrierspace.xpc");
+        start_raw_xpc_listener("com.apple.commcenter.mobile-helper-cbupdateservice");
+        start_raw_xpc_listener("com.apple.ipTelephony");
 
         NSLog(@"d2s-commcenter: ready (coretelephony.xpc + commcenter.xpc)");
         [[NSRunLoop mainRunLoop] run];

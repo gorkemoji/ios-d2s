@@ -10,6 +10,8 @@
 #include <sys/utsname.h>
 #include <unistd.h>
 
+extern int reboot(int howto);
+
 static int cmd_ls(int argc, char **argv) {
 	int longfmt = 0, showall = 0, i = 1;
 	while (i < argc && argv[i][0] == '-') {
@@ -258,7 +260,14 @@ static int cmd_mv(int argc, char **argv) {
 	return rename(argv[1], argv[2]) == 0 ? 0 : (perror("mv"), 1);
 }
 
-static const char *applets[] = { "ls", "du", "rm", "cat", "mkdir", "chmod", "chown", "kill", "uname", "id", "ln", "mv", NULL };
+static int cmd_reboot(int howto) {
+	sync();
+	usleep(200000);
+	sync();
+	return reboot(howto) == 0 ? 0 : (perror("reboot"), 1);
+}
+
+static const char *applets[] = { "ls", "du", "rm", "cat", "mkdir", "chmod", "chown", "kill", "uname", "id", "ln", "mv", "reboot", "poweroff", NULL };
 
 int main(int argc, char **argv) {
 	const char *base = strrchr(argv[0], '/');
@@ -289,6 +298,8 @@ int main(int argc, char **argv) {
 	if (strcmp(base, "id") == 0) return cmd_id();
 	if (strcmp(base, "ln") == 0) return cmd_ln(argc, argv);
 	if (strcmp(base, "mv") == 0) return cmd_mv(argc, argv);
+	if (strcmp(base, "reboot") == 0) return cmd_reboot(0);
+	if (strcmp(base, "poweroff") == 0) return cmd_reboot(0x08);
 	fprintf(stderr, "d2s-util: unknown applet %s\n", base);
 	return 1;
 }

@@ -28,7 +28,7 @@ index 4b8316078..8617e614a 100644
  # Directories for mig generated files
  #
 diff --git a/bsd/conf/files b/bsd/conf/files
-index 44274016a..33f47651d 100644
+index 44274016a..6594b0f7a 100644
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
 @@ -104,6 +104,28 @@ bsd/dev/dtrace/fasttrap.c		optional config_dtrace
@@ -60,7 +60,7 @@ index 44274016a..33f47651d 100644
  bsd/dev/mem.c				standard
  bsd/dev/munge.c 			optional config_requires_u32_munging
  bsd/dev/unix_startup.c			standard
-@@ -361,6 +382,9 @@ bsd/security/audit/audit_syscalls.c		standard
+@@ -361,6 +383,9 @@ bsd/security/audit/audit_syscalls.c		standard
  bsd/security/audit/audit_worker.c		optional config_audit
  
  bsd/pthread/pthread_shims.c		standard
@@ -70,7 +70,7 @@ index 44274016a..33f47651d 100644
  bsd/pthread/pthread_priority.c		standard
  bsd/pthread/pthread_workqueue.c		standard
  
-@@ -378,6 +402,50 @@ bsd/kern/kern_core.c			optional config_coredump
+@@ -378,6 +403,50 @@ bsd/kern/kern_core.c			optional config_coredump
  bsd/kern/kern_credential.c		standard
  bsd/kern/kern_crossarch.c		standard
  bsd/kern/kern_cs.c			standard
@@ -1680,6 +1680,27 @@ index 8559a6671..fed2060a8 100644
  
  	while (root) {
  		if (root->metaCast(ioblockstoragedriverClass)) {
+diff --git a/iokit/Kernel/IOStartIOKit.cpp b/iokit/Kernel/IOStartIOKit.cpp
+index d74c0632a..3afa7edbb 100644
+--- a/iokit/Kernel/IOStartIOKit.cpp
++++ b/iokit/Kernel/IOStartIOKit.cpp
+@@ -46,6 +46,7 @@
+ #include <IOKit/IOKitKeysPrivate.h>
+ #include <IOKit/IOInterruptAccountingPrivate.h>
+ #include <IOKit/assert.h>
++#include <pexpert/arm64/board_config.h>
+ #include <sys/conf.h>
+ 
+ #include "IOKitKernelInternal.h"
+@@ -187,7 +188,7 @@ StartIOKitMatching(void)
+ 		panic("Failed to start IOService matching");
+ 	}
+ 
+-#if !NO_KEXTD
++#if !NO_KEXTD && !defined(D2S)
+ 	if (OSKext::iokitDaemonAvailable()) {
+ 		/* Add a busy count to keep the registry busy until the IOKit daemon has
+ 		 * completely finished launching. This is decremented when the IOKit daemon
 diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 index 2613ab5d4..163fce187 100644
 --- a/iokit/Kernel/IOUserClient.cpp
@@ -3083,7 +3104,7 @@ index 94e91306b..b082a10b5 100644
  cpu_timebase_init(boolean_t from_boot)
  {
 diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
-index 76582da51..63803123e 100644
+index 76582da51..0bac4072a 100644
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
 @@ -464,7 +464,10 @@ user_cont_hwclock_allowed(void)
@@ -3098,44 +3119,40 @@ index 76582da51..63803123e 100644
  	return USER_TIMEBASE_NOSPEC_APPLE;
  #elif __ARM_ARCH_8_6__
  	return USER_TIMEBASE_NOSPEC;
-+@@ -748,13 +751,37 @@ halt_all_cpus(boolean_t reboot)
-+ {
-+ 	if (reboot) {
-+ 		printf("MACH Reboot\n");
-+ 		PEHaltRestart(kPERestartCPU);
-+ 	} else {
-+ 		printf("CPU halted\n");
-+ 		PEHaltRestart(kPEHaltCPU);
-+ 	}
-++#if defined(D2S)
-++	{
-++		extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
-++		vm_offset_t pmu = ml_io_map(0x15860000ULL, 0x4000);
-++		if (pmu) {
-++			if (reboot) {
-++				*(volatile uint32_t *)(pmu + 0x0404u) = 0;
-++				__asm__ volatile ("dsb sy" ::: "memory");
-++				*(volatile uint32_t *)(pmu + 0x3a00u) = (1u << 1);
-++				__asm__ volatile ("dsb sy" ::: "memory");
-++			} else {
-++				/* Exynos 9825 PS_HOLD_CONTROL (0x030c): clear bit 8 to cut PMIC power */
-++				*(volatile uint32_t *)(pmu + 0x030cu) &= ~(1u << 8);
-++				__asm__ volatile ("dsb sy" ::: "memory");
-++			}
-++		}
-++		register uint64_t x0 __asm__("x0") = reboot ? 0x84000009ULL : 0x84000008ULL;
-++		__asm__ volatile ("smc #0" : "+r"(x0) :: "x1", "x2", "x3");
-++	}
-++#endif
-+ 	while (1) {
-++#if defined(D2S)
-++		__asm__ volatile ("wfi");
-++#else
-+ 		;
-++#endif
-+ 	}
-+ }
-@@ -954,6 +957,16 @@ ml_parse_cpu_topology(void)
+@@ -753,8 +756,32 @@ halt_all_cpus(boolean_t reboot)
+ 		printf("CPU halted\n");
+ 		PEHaltRestart(kPEHaltCPU);
+ 	}
++#if defined(D2S)
++	{
++		extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++		vm_offset_t pmu = ml_io_map(0x15860000ULL, 0x4000);
++		if (pmu) {
++			if (reboot) {
++				*(volatile uint32_t *)(pmu + 0x0404u) = 0;
++				__asm__ volatile ("dsb sy" ::: "memory");
++				*(volatile uint32_t *)(pmu + 0x3a00u) = (1u << 1);
++				__asm__ volatile ("dsb sy" ::: "memory");
++			} else {
++				/* Exynos 9825 PS_HOLD_CONTROL (0x030c): clear bit 8 to cut PMIC power */
++				*(volatile uint32_t *)(pmu + 0x030cu) &= ~(1u << 8);
++				__asm__ volatile ("dsb sy" ::: "memory");
++			}
++		}
++		register uint64_t x0 __asm__("x0") = reboot ? 0x84000009ULL : 0x84000008ULL;
++		__asm__ volatile ("smc #0" : "+r"(x0) :: "x1", "x2", "x3");
++	}
++#endif
+ 	while (1) {
++#if defined(D2S)
++		__asm__ volatile ("wfi");
++#else
+ 		;
++#endif
+ 	}
+ }
+ 
+@@ -954,6 +981,16 @@ ml_parse_cpu_topology(void)
  	const boolean_t cpus_boot_arg_present = PE_parse_boot_argn("cpus", &cpu_boot_arg, sizeof(cpu_boot_arg));
  	const boolean_t cpumask_boot_arg_present = PE_parse_boot_argn("cpumask", &cpumask_boot_arg, sizeof(cpumask_boot_arg));
  
@@ -3152,7 +3169,7 @@ index 76582da51..63803123e 100644
  	// The cpus=N and cpumask=N boot args cannot be used simultaneously. Flag this
  	// so that we trigger a panic later in the boot process, once serial is enabled.
  	if (cpus_boot_arg_present && cpumask_boot_arg_present) {
-@@ -1037,7 +1050,17 @@ ml_parse_cpu_topology(void)
+@@ -1037,7 +1074,17 @@ ml_parse_cpu_topology(void)
  		 * on the value provided by EDT. Instead, use the MPIDR value to see if we have
  		 * seen this exact cluster before. If so, then reuse that cluster ID for this CPU.
  		 */
@@ -3171,7 +3188,7 @@ index 76582da51..63803123e 100644
  		uint32_t phys_cluster_id = MPIDR_CLUSTER_ID(cpu->phys_id);
  #else
  		uint32_t phys_cluster_id = (cpu->cluster_type == CLUSTER_TYPE_P);
-@@ -1071,14 +1094,20 @@ ml_parse_cpu_topology(void)
+@@ -1071,14 +1118,20 @@ ml_parse_cpu_topology(void)
  			ml_read_reg_range(child, "cpm-impl-reg", &cluster->cpm_IMPL_pa, &cluster->cpm_IMPL_len);
  		}
  
@@ -3193,7 +3210,7 @@ index 76582da51..63803123e 100644
  
  		cluster->num_cpus++;
  		cluster->cpu_mask |= 1ULL << cpu->cpu_id;
-@@ -1091,7 +1120,7 @@ ml_parse_cpu_topology(void)
+@@ -1091,7 +1144,7 @@ ml_parse_cpu_topology(void)
  
  	}
  
@@ -3202,7 +3219,7 @@ index 76582da51..63803123e 100644
  	/*
  	 * Build the cluster offset array, ensuring that the region reserved
  	 * for each physical cluster contains enough entries to be indexed
-@@ -2035,7 +2064,11 @@ ml_set_decrementer(uint32_t dec_value)
+@@ -2035,7 +2088,11 @@ ml_set_decrementer(uint32_t dec_value)
  	if (cdp->cpu_set_decrementer_func) {
  		cdp->cpu_set_decrementer_func(dec_value);
  	} else {
@@ -3214,7 +3231,7 @@ index 76582da51..63803123e 100644
  	}
  }
  
-@@ -2048,7 +2081,10 @@ ml_set_decrementer(uint32_t dec_value)
+@@ -2048,7 +2105,10 @@ ml_set_decrementer(uint32_t dec_value)
  static inline uint64_t
  nonspeculative_timebase(void)
  {
@@ -3226,7 +3243,7 @@ index 76582da51..63803123e 100644
  	return __builtin_arm_rsr64("ACNTVCT_EL0");
  #elif __ARM_ARCH_8_6__
  	return __builtin_arm_rsr64("CNTVCTSS_EL0");
-@@ -2129,7 +2165,11 @@ ml_get_speculative_timebase(void)
+@@ -2129,7 +2189,11 @@ ml_get_speculative_timebase(void)
  	do {
  		timebase = getCpuDatap()->cpu_base_timebase;
  		os_compiler_barrier();
@@ -3238,7 +3255,7 @@ index 76582da51..63803123e 100644
  
  		os_compiler_barrier();
  	} while (getCpuDatap()->cpu_base_timebase != timebase);
-@@ -2156,7 +2196,11 @@ ml_get_decrementer(void)
+@@ -2156,7 +2220,11 @@ ml_get_decrementer(void)
  	} else {
  		uint64_t wide_val;
  
@@ -3250,7 +3267,7 @@ index 76582da51..63803123e 100644
  		dec = (uint32_t)wide_val;
  		assert(wide_val == (uint64_t)dec);
  	}
-@@ -2164,10 +2208,26 @@ ml_get_decrementer(void)
+@@ -2164,10 +2232,26 @@ ml_get_decrementer(void)
  	return dec;
  }
  
@@ -3277,23 +3294,23 @@ index 76582da51..63803123e 100644
  	return ((cntv_ctl & CNTV_CTL_EL0_ISTATUS) != 0) ? TRUE : FALSE;
  }
  
-+@@ -2229,9 +2289,15 @@ _enable_timebase_event_stream(uint32_t bit_index)
-+ 	 * If the SOC supports it (and it isn't broken), enable
-+ 	 * EL0 access to the timebase registers.
-+ 	 */
-++#if defined(D2S)
-++	/* Allow EL0 apps (e.g. ARMCPUZ) to read CNTPCT_EL0 / CNTVCT_EL0 / CNTFRQ_EL0 without SIGILL,
-++	 * while keeping user_timebase_type() == USER_TIMEBASE_NONE for mach_absolute_time(). */
-++	cntkctl |= (CNTKCTL_EL1_PL0PCTEN | CNTKCTL_EL1_PL0VCTEN);
-++#else
-+ 	if (user_timebase_type() != USER_TIMEBASE_NONE) {
-+ 		cntkctl |= (CNTKCTL_EL1_PL0PCTEN | CNTKCTL_EL1_PL0VCTEN);
-+ 	}
-++#endif
-+ 
-+ 	__builtin_arm_wsr64("CNTKCTL_EL1", cntkctl);
-+ }
-+@@ -2244,9 +2310,14 @@ _enable_virtual_timer(void)
+@@ -2229,9 +2313,15 @@ _enable_timebase_event_stream(uint32_t bit_index)
+ 	 * If the SOC supports it (and it isn't broken), enable
+ 	 * EL0 access to the timebase registers.
+ 	 */
++#if defined(D2S)
++	/* Allow EL0 apps (e.g. ARMCPUZ) to read CNTPCT_EL0 / CNTVCT_EL0 / CNTFRQ_EL0 without SIGILL,
++	 * while keeping user_timebase_type() == USER_TIMEBASE_NONE for mach_absolute_time(). */
++	cntkctl |= (CNTKCTL_EL1_PL0PCTEN | CNTKCTL_EL1_PL0VCTEN);
++#else
+ 	if (user_timebase_type() != USER_TIMEBASE_NONE) {
+ 		cntkctl |= (CNTKCTL_EL1_PL0PCTEN | CNTKCTL_EL1_PL0VCTEN);
+ 	}
++#endif
+ 
+ 	__builtin_arm_wsr64("CNTKCTL_EL1", cntkctl);
+ }
+@@ -2244,9 +2334,14 @@ _enable_virtual_timer(void)
  {
  	uint64_t cntvctl = CNTV_CTL_EL0_ENABLE; /* One wants to use 32 bits, but "mrs" prefers it this way */
  

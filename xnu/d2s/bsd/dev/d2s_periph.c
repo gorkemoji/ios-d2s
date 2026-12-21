@@ -18,6 +18,7 @@
 #include <sys/conf.h>
 #include <sys/fcntl.h>
 #include <sys/uio.h>
+#include <sys/reboot.h>
 #include <miscfs/devfs/devfs.h>
 #include <kern/clock.h>
 #include <kern/locks.h>
@@ -29,7 +30,10 @@
 #include <libkern/libkern.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size,
+    unsigned int flags);
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+extern int reboot_kernel(int howto, char *message);
 
 static LCK_GRP_DECLARE(periph_lck_grp, "d2s_periph");
 static LCK_MTX_DECLARE(periph_lock, &periph_lck_grp);
@@ -392,8 +396,11 @@ sysctl_d2s_torch SYSCTL_HANDLER_ARGS
 #define DWC3_PA                 0x10C00000ULL
 #define USBPHY_PA               0x10B00000ULL
 
+#define DWC_GSBUSCFG0           0xc100u
+#define DWC_GSBUSCFG1           0xc104u
 #define DWC_GCTL                0xc110u
 #define DWC_GSNPSID             0xc120u
+#define DWC_GUCTL               0xc12cu
 #define DWC_GHWPARAMS0          0xc140u
 #define DWC_GSTS                0xc118u
 #define DWC_GUSB2PHYCFG         0xc200u
@@ -402,6 +409,7 @@ sysctl_d2s_torch SYSCTL_HANDLER_ARGS
 #define DWC_GEVNTADRHI          0xc404u
 #define DWC_GEVNTSIZ            0xc408u
 #define DWC_GEVNTCOUNT          0xc40cu
+#define DWC_GFLADJ              0xc630u
 #define DWC_DCFG                0xc700u
 #define DWC_DCTL                0xc704u
 #define DWC_DEVTEN              0xc708u
@@ -452,7 +460,10 @@ static struct {
 	enum { UEP0_SETUP, UEP0_DATA, UEP0_WAIT_STATUS2, UEP0_WAIT_STATUS3, UEP0_STATUS } state;
 	bool        data_in;
 	uint32_t    events;
+	uint32_t    setups;
 	uint32_t    last_ev;
+	int         start_rc;
+	uint32_t    ev_log[6];
 	uint32_t    speed;
 	uint32_t    addr;
 	bool        configured;
@@ -464,9 +475,9 @@ static struct {
 } g_ud = { .status = "stopped" };
 
 static void
-ud_sync(uint32_t off, uint32_t len)
+ud_sync(uint32_t off __unused, uint32_t len __unused)
 {
-	flush_dcache64((addr64_t)(g_ud.dma_pa + off), len, TRUE);
+	__asm__ volatile ("dsb sy" ::: "memory");
 }
 
 static void
@@ -511,7 +522,7 @@ ud_start_trb(unsigned ep, uint32_t trb, uint32_t buf, uint32_t len, uint32_t ctl
 		ud_sync(buf, len);
 	}
 	uint64_t tpa = g_ud.dma_pa + trb;
-	(void)ud_epcmd(ep, DEPCMD_STARTTRANSFER, (uint32_t)(tpa >> 32), (uint32_t)tpa, 0);
+	g_ud.start_rc = ud_epcmd(ep, DEPCMD_STARTTRANSFER, (uint32_t)(tpa >> 32), (uint32_t)tpa, 0);
 }
 
 static void
@@ -565,6 +576,7 @@ ud_string(unsigned idx, uint8_t *out)
 static void
 ud_setup(void)
 {
+	g_ud.setups++;
 	const uint8_t *st = (const uint8_t *)(g_ud.dma + UD_SETUP);
 	uint8_t *data = (uint8_t *)(g_ud.dma + UD_DATA);
 	uint8_t type = st[0], req = st[1];
@@ -630,7 +642,7 @@ ud_event(uint32_t ev)
 			(void)ud_epcmd(0, DEPCMD_SETEPCONFIG, (0u << 1) | (64u << 3) | (2u << 30),
 			    (1u << 8) | (1u << 10) | (0u << 25), 0);
 			(void)ud_epcmd(1, DEPCMD_SETEPCONFIG, (0u << 1) | (64u << 3) | (2u << 30),
-			    (1u << 8) | (1u << 10) | (0u << 25), 0);
+			    (1u << 8) | (1u << 10) | (1u << 25), 0);
 		}
 		return;
 	}
@@ -680,10 +692,11 @@ ud_poll_thread(void *arg __unused, wait_result_t wr __unused)
 			for (uint32_t done = 0; done < count; done += 4) {
 				uint32_t ev = *(volatile uint32_t *)(g_ud.dma + UD_EVT_OFF + g_ud.evt_pos);
 				g_ud.evt_pos = (g_ud.evt_pos + 4) % UD_EVT_SIZE;
+				g_ud.ev_log[g_ud.events % 6u] = ev;
 				g_ud.events++;
 				ud_event(ev);
+				pr_wr(g_dwc3, DWC_GEVNTCOUNT, 4u);
 			}
-			pr_wr(g_dwc3, DWC_GEVNTCOUNT, count);
 		} else if (quiet < 250) {
 			quiet++;
 		}
@@ -711,10 +724,38 @@ usb_phy_power_on(void)
 	delay(100);
 
 	if (g_usbphy) {
-		pr_wr(g_usbphy, 0x48u, pr_rd(g_usbphy, 0x48u) & ~0x110u);
-		pr_wr(g_usbphy, 0x30u, pr_rd(g_usbphy, 0x30u) & ~0x06u);
-		pr_wr(g_usbphy, 0x50u, (pr_rd(g_usbphy, 0x50u) & ~0x0fu) | 0x30u);
-		pr_wr(g_usbphy, 0x54u, (pr_rd(g_usbphy, 0x54u) & ~(1u << 28)) | 0x3000u);
+		/* Q-channel forced (LINK_CTRL 0x04), matching Exynos USBCON bring-up */
+		pr_wr(g_usbphy, 0x04u, (pr_rd(g_usbphy, 0x04u) | 0x1e00u) & ~0x0100u);
+		delay(500);
+		pr_wr(g_usbphy, 0x04u, pr_rd(g_usbphy, 0x04u) | 0x0100u);
+		delay(500);
+
+		/* Assert PHY20/PHY30 soft resets in CLKRST (0x20), UTMI out of suspend/pulldown */
+		pr_wr(g_usbphy, 0x20u, pr_rd(g_usbphy, 0x20u) | 0x300cu);
+		pr_wr(g_usbphy, 0x50u, pr_rd(g_usbphy, 0x50u) & ~0x0fu);
+		/* HSP (0x54): preserve BIT(28) RETENABLEN, enable COMMONONN | EN_UTMISUSPEND */
+		pr_wr(g_usbphy, 0x54u, pr_rd(g_usbphy, 0x54u) | 0x0300u);
+		delay(100);
+
+		/* Bus filter bypass + force VBUSVALID/BVALID + external VBUS valid */
+		pr_wr(g_usbphy, 0x04u, pr_rd(g_usbphy, 0x04u) | 0x00f0u);
+		pr_wr(g_usbphy, 0x50u, pr_rd(g_usbphy, 0x50u) | 0x0030u);
+		pr_wr(g_usbphy, 0x54u, pr_rd(g_usbphy, 0x54u) | 0x3000u);
+		/* HSP_TUNE (0x58): beyond2lte hs_tune (tx_vref=0xc, tx_res=3, tx_pre_emp=3, rx_sqrx=3, compdis=7) */
+		pr_wr(g_usbphy, 0x58u, (pr_rd(g_usbphy, 0x58u) & ~0xf06c0707u) | 0xc06c0307u);
+		/* HSP_TEST (0x5c): clear BIT(24) HSP_TEST_SIDDQ to power on HS PHY */
+		pr_wr(g_usbphy, 0x5cu, pr_rd(g_usbphy, 0x5cu) & ~(1u << 24));
+		delay(10);
+
+		/* Release PHY20/PHY30/PORT resets in CLKRST (0x20) + clear legacy 0x30 reset */
+		pr_wr(g_usbphy, 0x20u, (pr_rd(g_usbphy, 0x20u) & ~0x200au) | 0x1004u);
+		pr_wr(g_usbphy, 0x30u, 0u);
+		delay(75);
+
+		/* Force PIPE3 idle (HS-only), PMA low-power, OCD port selects */
+		pr_wr(g_usbphy, 0x04u, (pr_rd(g_usbphy, 0x04u) & ~(1u << 17)) | (1u << 16) | (1u << 18));
+		pr_wr(g_usbphy, 0x48u, (pr_rd(g_usbphy, 0x48u) & ~0x100u) | 0x0010u);
+		pr_wr(g_usbphy, 0x08u, pr_rd(g_usbphy, 0x08u) | 0x000cu);
 		delay(1000);
 	}
 }
@@ -738,24 +779,27 @@ usb_gadget_start(bool init_phy)
 	g_ud.u2_after = pr_rd(g_pmu, PMU_USBDRD_PHY);
 
 	if (!g_ud.dma) {
-		if (kmem_alloc_contig(kernel_map, &g_ud.dma, UD_SIZE, PAGE_MASK, 0, 0,
+		vm_offset_t raw_va = 0;
+		if (kmem_alloc_contig(kernel_map, &raw_va, UD_SIZE, PAGE_MASK, 0, 0,
 		    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 			snprintf(g_ud.status, sizeof(g_ud.status), "no_dma");
 			return ENOMEM;
 		}
-		ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)g_ud.dma);
+		ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)raw_va);
 		if (!pn) return ENOMEM;
 		g_ud.dma_pa = ptoa_64(pn);
+		for (uint32_t o = 0; o < UD_SIZE; o += 64) {
+			__asm__ volatile ("dc civac, %0" :: "r"(raw_va + o) : "memory");
+		}
+		__asm__ volatile ("dsb sy" ::: "memory");
+		g_ud.dma = ml_io_map_unmappable((vm_offset_t)g_ud.dma_pa, UD_SIZE, VM_WIMG_WCOMB);
+		if (!g_ud.dma) {
+			snprintf(g_ud.status, sizeof(g_ud.status), "no_wcomb");
+			return ENOMEM;
+		}
 	}
 
 	g_ud.run = false;
-	pr_wr(g_dwc3, DWC_GCTL, (pr_rd(g_dwc3, DWC_GCTL) & ~(3u << 12)) | (2u << 12) | 1u);
-	uint32_t u2cfg = pr_rd(g_dwc3, DWC_GUSB2PHYCFG) & ~(1u << 6);
-	pr_wr(g_dwc3, DWC_GUSB2PHYCFG, u2cfg | (1u << 31));
-	delay(100);
-	pr_wr(g_dwc3, DWC_GUSB2PHYCFG, u2cfg & ~(1u << 31));
-	delay(100);
-
 	pr_wr(g_dwc3, DWC_DCTL, DCTL_CSFTRST);
 	int i;
 	for (i = 0; i < 500 && (pr_rd(g_dwc3, DWC_DCTL) & DCTL_CSFTRST); i++) {
@@ -765,34 +809,51 @@ usb_gadget_start(bool init_phy)
 		snprintf(g_ud.status, sizeof(g_ud.status), "csftrst_stuck");
 		return ETIMEDOUT;
 	}
-	pr_wr(g_dwc3, DWC_GEVNTADRLO, (uint32_t)(g_ud.dma_pa + UD_EVT_OFF));
-	pr_wr(g_dwc3, DWC_GEVNTADRHI, (uint32_t)((g_ud.dma_pa + UD_EVT_OFF) >> 32));
-	pr_wr(g_dwc3, DWC_GEVNTSIZ, (1u << 31) | UD_EVT_SIZE);
-	pr_wr(g_dwc3, DWC_GEVNTCOUNT, pr_rd(g_dwc3, DWC_GEVNTCOUNT) & 0xffffu);
 	g_ud.evt_pos = 0;
 	g_ud.events = 0;
+	g_ud.setups = 0;
 	g_ud.addr = 0;
 	g_ud.configured = false;
+	memset(g_ud.ev_log, 0, sizeof(g_ud.ev_log));
 
-	pr_wr(g_dwc3, DWC_GUSB2PHYCFG, pr_rd(g_dwc3, DWC_GUSB2PHYCFG) & ~(1u << 6));
-	pr_wr(g_dwc3, DWC_GUSB3PIPECTL, pr_rd(g_dwc3, DWC_GUSB3PIPECTL) & ~(1u << 17));
+	/* 16-bit UTMI (PHYIF_16 | USBTRDTIM=5), SUSPHY for unused SS PIPE3, 240 MHz GFLADJ */
+	pr_wr(g_dwc3, DWC_GUSB2PHYCFG,
+	    (pr_rd(g_dwc3, DWC_GUSB2PHYCFG) & ~((1u << 30) | (1u << 8) | (1u << 6) | (1u << 4) | (0xfu << 10))) |
+	    (1u << 3) | (5u << 10));
+	pr_wr(g_dwc3, DWC_GUSB3PIPECTL, pr_rd(g_dwc3, DWC_GUSB3PIPECTL) | (1u << 17));
+	pr_wr(g_dwc3, DWC_GFLADJ,
+	    (pr_rd(g_dwc3, DWC_GFLADJ) & ~(0x3fu | (1u << 7) | (0x3fffu << 8) | (1u << 23) | (0x7fu << 24))) |
+	    0x20u | (1u << 7) | (1u << 23) | (0xcu << 24));
+	pr_wr(g_dwc3, DWC_GCTL,
+	    (pr_rd(g_dwc3, DWC_GCTL) & ~((3u << 12) | (3u << 4))) |
+	    (2u << 12) | (1u << 10));
+	pr_wr(g_dwc3, DWC_GSBUSCFG0,
+	    (pr_rd(g_dwc3, DWC_GSBUSCFG0) & 0x0000ffffu) |
+	    (1u << 0) | (1u << 3) | (2u << 16) | (2u << 20) | (2u << 24) | (2u << 28));
+	pr_wr(g_dwc3, DWC_GSBUSCFG1, pr_rd(g_dwc3, DWC_GSBUSCFG1) | (3u << 8));
+	pr_wr(g_dwc3, DWC_GUCTL, pr_rd(g_dwc3, DWC_GUCTL) | (1u << 14));
 	delay(100);
 
-	pr_wr(g_dwc3, DWC_DCFG, pr_rd(g_dwc3, DWC_DCFG) & ~(7u | (0x7fu << 3)));
-	pr_wr(g_dwc3, DWC_DEVTEN, 0x7u);
+	pr_wr(g_dwc3, DWC_GEVNTADRLO, (uint32_t)(g_ud.dma_pa + UD_EVT_OFF));
+	pr_wr(g_dwc3, DWC_GEVNTADRHI, (uint32_t)((g_ud.dma_pa + UD_EVT_OFF) >> 32));
+	pr_wr(g_dwc3, DWC_GEVNTSIZ, UD_EVT_SIZE);
+	pr_wr(g_dwc3, DWC_GEVNTCOUNT, 0u);
+
+	pr_wr(g_dwc3, DWC_DCFG, pr_rd(g_dwc3, DWC_DCFG) & ~(7u | (0x7fu << 3) | (1u << 22)));
+	pr_wr(g_dwc3, DWC_DEVTEN, 0xfu);
 	g_ud.ep_fail_step = 0;
 	if (ud_epcmd(0, DEPCMD_DEPSTARTCFG, 0, 0, 0) || (++g_ud.ep_fail_step, 0) ||
-	    ud_epcmd(0, DEPCMD_SETEPCONFIG, (0u << 1) | (64u << 3), (1u << 8) | (1u << 10) | (0u << 25), 0) || (++g_ud.ep_fail_step, 0) ||
 	    ud_epcmd(0, DEPCMD_SETTRANSFRESOURCE, 1, 0, 0) || (++g_ud.ep_fail_step, 0) ||
-	    ud_epcmd(1, DEPCMD_SETEPCONFIG, (0u << 1) | (64u << 3), (1u << 8) | (1u << 10) | (0u << 25), 0) || (++g_ud.ep_fail_step, 0) ||
-	    ud_epcmd(1, DEPCMD_SETTRANSFRESOURCE, 1, 0, 0)) {
+	    ud_epcmd(1, DEPCMD_SETTRANSFRESOURCE, 1, 0, 0) || (++g_ud.ep_fail_step, 0) ||
+	    ud_epcmd(0, DEPCMD_SETEPCONFIG, (0u << 1) | (64u << 3), (1u << 8) | (1u << 10) | (0u << 25), 0) || (++g_ud.ep_fail_step, 0) ||
+	    ud_epcmd(1, DEPCMD_SETEPCONFIG, (0u << 1) | (64u << 3), (1u << 8) | (1u << 10) | (1u << 25), 0)) {
 		snprintf(g_ud.status, sizeof(g_ud.status), "ep0_fail(s=%u v=%#x)",
 		    g_ud.ep_fail_step, g_ud.ep_fail_val);
 		return EIO;
 	}
 	pr_wr(g_dwc3, DWC_DALEPENA, 0x3u);
 	ud_start_setup();
-	pr_wr(g_dwc3, DWC_DCTL, pr_rd(g_dwc3, DWC_DCTL) | DCTL_RUN_STOP);
+	pr_wr(g_dwc3, DWC_DCTL, (pr_rd(g_dwc3, DWC_DCTL) & ~((1u << 4) | (0xfu << 9))) | DCTL_RUN_STOP);
 	for (i = 0; i < 500 && (pr_rd(g_dwc3, DWC_DSTS) & DSTS_DEVCTRLHLT); i++) {
 		delay(1000);
 	}
@@ -812,7 +873,7 @@ usb_gadget_start(bool init_phy)
 static int
 sysctl_d2s_usb_stat SYSCTL_HANDLER_ARGS
 {
-	char buf[1024];
+	char buf[1536];
 	lck_mtx_lock(&periph_lock);
 	if (!g_pmu) g_pmu = ml_io_map(PMU_PA, 0x4000);
 	if (!g_pmu) {
@@ -838,14 +899,28 @@ sysctl_d2s_usb_stat SYSCTL_HANDLER_ARGS
 			for (uint32_t o = 0; o < 0x80u && pos + 16 < (int)sizeof(buf); o += 4) {
 				pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, "%s%x", o ? "," : "", pr_rd(g_usbphy, o));
 			}
+			uint32_t trb2 = 0, trb3 = 0, st0 = 0, st1 = 0;
+			if (g_ud.dma) {
+				__asm__ volatile ("dsb sy" ::: "memory");
+				volatile uint32_t *tp = (volatile uint32_t *)(g_ud.dma + UD_TRB_OUT);
+				volatile uint32_t *sp = (volatile uint32_t *)(g_ud.dma + UD_SETUP);
+				trb2 = tp[2];
+				trb3 = tp[3];
+				st0 = sp[0];
+				st1 = sp[1];
+			}
 			snprintf(buf + pos, sizeof(buf) - (size_t)pos,
 			    " dwc3(id=%#x gctl=%#x gsts=%#x u2cfg=%#x u3ctl=%#x dcfg=%#x dctl=%#x dsts=%#x) "
-			    "gadget(%s ev=%u last=%#x spd=%u addr=%u cfg=%d u2=%#x->%#x)",
+			    "gadget(%s ev=%u su=%u sr=%d last=%#x spd=%u addr=%u cfg=%d u2=%#x->%#x) "
+			    "evlog=(%x,%x,%x,%x,%x,%x) trb=(%x,%x) st=(%x,%x)",
 			    pr_rd(g_dwc3, DWC_GSNPSID), pr_rd(g_dwc3, DWC_GCTL), pr_rd(g_dwc3, DWC_GSTS),
 			    pr_rd(g_dwc3, DWC_GUSB2PHYCFG), pr_rd(g_dwc3, DWC_GUSB3PIPECTL),
 			    pr_rd(g_dwc3, DWC_DCFG), pr_rd(g_dwc3, DWC_DCTL), pr_rd(g_dwc3, DWC_DSTS),
-			    g_ud.status, g_ud.events, g_ud.last_ev, g_ud.speed, g_ud.addr,
-			    g_ud.configured ? 1 : 0, g_ud.u2_before, g_ud.u2_after);
+			    g_ud.status, g_ud.events, g_ud.setups, g_ud.start_rc, g_ud.last_ev, g_ud.speed, g_ud.addr,
+			    g_ud.configured ? 1 : 0, g_ud.u2_before, g_ud.u2_after,
+			    g_ud.ev_log[0], g_ud.ev_log[1], g_ud.ev_log[2],
+			    g_ud.ev_log[3], g_ud.ev_log[4], g_ud.ev_log[5],
+			    trb2, trb3, st0, st1);
 		} else {
 			snprintf(buf, sizeof(buf),
 			    "pd_fsys0a(cfg=%#x stat=%#x) dwc3/phy map_failed", pd_cfg, pd_stat);
@@ -886,6 +961,50 @@ parse_hex_pair(const char *s, uint32_t *a, uint32_t *b)
 	return *p == '\0';
 }
 
+static bool
+parse_hex_triple(const char *s, uint32_t *a, uint32_t *b, uint32_t *c)
+{
+	const char *p = s;
+	uint32_t *out[3] = { a, b, c };
+	for (int k = 0; k < 3; k++) {
+		while (*p == ' ') p++;
+		if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) p += 2;
+		uint32_t v = 0;
+		int digits = 0;
+		while (*p && *p != ' ') {
+			char ch = *p++;
+			uint32_t d;
+			if (ch >= '0' && ch <= '9') d = (uint32_t)(ch - '0');
+			else if (ch >= 'a' && ch <= 'f') d = (uint32_t)(10 + ch - 'a');
+			else if (ch >= 'A' && ch <= 'F') d = (uint32_t)(10 + ch - 'A');
+			else return false;
+			v = (v << 4) | d;
+			if (++digits > 8) return false;
+		}
+		if (digits == 0) return false;
+		*out[k] = v;
+	}
+	while (*p == ' ') p++;
+	return *p == '\0';
+}
+
+static vm_offset_t
+d2s_map_usb_page(uint32_t pa)
+{
+	static struct { uint32_t pa; vm_offset_t va; } cache[8];
+	static unsigned ncache;
+	for (unsigned i = 0; i < ncache; i++) {
+		if (cache[i].pa == pa) return cache[i].va;
+	}
+	vm_offset_t va = ml_io_map((vm_offset_t)pa, 0x1000);
+	if (va && ncache < (sizeof(cache) / sizeof(cache[0]))) {
+		cache[ncache].pa = pa;
+		cache[ncache].va = va;
+		ncache++;
+	}
+	return va;
+}
+
 static int
 sysctl_d2s_usb_cmd SYSCTL_HANDLER_ARGS
 {
@@ -908,6 +1027,45 @@ sysctl_d2s_usb_cmd SYSCTL_HANDLER_ARGS
 		err = usb_gadget_start(true);
 	} else if (strcmp(cmd, "start_raw") == 0) {
 		err = usb_gadget_start(false);
+	} else if (strncmp(cmd, "rd ", 3) == 0) {
+		uint32_t pa = 0, off = 0;
+		if (!parse_hex_pair(cmd + 3, &pa, &off) || (pa & 0xfffu) != 0 ||
+		    pa < 0x10a00000u || pa > 0x10cf0000u || (off & 3u) != 0 || off >= 0x1000u) {
+			err = EINVAL;
+		} else {
+			if (!g_pmu) g_pmu = ml_io_map(PMU_PA, 0x4000);
+			if (pa >= 0x10ae0000u && (!g_pmu || (pr_rd(g_pmu, PMU_PD_FSYS0A_STAT) & 1u) == 0)) {
+				err = ENXIO;
+			} else {
+				vm_offset_t va = d2s_map_usb_page(pa);
+				if (!va) {
+					err = ENXIO;
+				} else {
+					snprintf(g_ud.status, sizeof(g_ud.status), "rd[%#x+%#x]=%#x", pa, off, pr_rd(va, off));
+					err = 0;
+				}
+			}
+		}
+	} else if (strncmp(cmd, "wr ", 3) == 0) {
+		uint32_t pa = 0, off = 0, val = 0;
+		if (!parse_hex_triple(cmd + 3, &pa, &off, &val) || (pa & 0xfffu) != 0 ||
+		    pa < 0x10ae0000u || pa > 0x10cf0000u || (off & 3u) != 0 || off >= 0x1000u) {
+			err = EINVAL;
+		} else {
+			if (!g_pmu) g_pmu = ml_io_map(PMU_PA, 0x4000);
+			if (!g_pmu || (pr_rd(g_pmu, PMU_PD_FSYS0A_STAT) & 1u) == 0) {
+				err = ENXIO;
+			} else {
+				vm_offset_t va = d2s_map_usb_page(pa);
+				if (!va) {
+					err = ENXIO;
+				} else {
+					pr_wr(va, off, val);
+					snprintf(g_ud.status, sizeof(g_ud.status), "wr[%#x+%#x]=%#x", pa, off, pr_rd(va, off));
+					err = 0;
+				}
+			}
+		}
 	} else if (strncmp(cmd, "phy ", 4) == 0 || strncmp(cmd, "dwc ", 4) == 0) {
 		uint32_t off = 0, val = 0;
 		bool is_phy = (cmd[0] == 'p');
@@ -1497,9 +1655,78 @@ sysctl_d2s_sd_cmd SYSCTL_HANDLER_ARGS
 	return err;
 }
 
+static int g_power_howto = -1;
+static bool g_power_pending = false;
+static int g_power_sleep_chan;
+
+static void
+d2s_power_action_thread(void *arg __unused, wait_result_t wr __unused)
+{
+	uint64_t deadline;
+	clock_interval_to_deadline(100, NSEC_PER_MSEC, &deadline);
+	(void)assert_wait_deadline(&g_power_sleep_chan, THREAD_UNINT, deadline);
+	thread_block(THREAD_CONTINUE_NULL);
+	int howto = g_power_howto;
+	printf("D2S POWER: executing reboot_kernel(howto=%#x)\n", howto);
+	(void)reboot_kernel(howto, NULL);
+}
+
+static int
+sysctl_d2s_power_action SYSCTL_HANDLER_ARGS
+{
+	if (req->newptr == USER_ADDR_NULL) {
+		const char *st = g_power_pending ? "pending" : "ready";
+		return SYSCTL_OUT(req, st, strlen(st) + 1);
+	}
+	char cmd[32];
+	size_t n = req->newlen;
+	if (n == 0 || n >= sizeof(cmd)) {
+		return EINVAL;
+	}
+	int err = SYSCTL_IN(req, cmd, n);
+	if (err) {
+		return err;
+	}
+	cmd[n] = '\0';
+	while (n > 0 && (cmd[n - 1] == '\n' || cmd[n - 1] == '\r' || cmd[n - 1] == ' ')) {
+		cmd[--n] = '\0';
+	}
+	int howto;
+	if (strcmp(cmd, "poweroff") == 0) {
+		howto = RB_HALT;
+	} else if (strcmp(cmd, "reboot") == 0) {
+		howto = RB_AUTOBOOT;
+	} else {
+		return EINVAL;
+	}
+	lck_mtx_lock(&periph_lock);
+	if (g_power_pending) {
+		lck_mtx_unlock(&periph_lock);
+		return EBUSY;
+	}
+	g_power_howto = howto;
+	g_power_pending = true;
+	lck_mtx_unlock(&periph_lock);
+
+	thread_t th;
+	kern_return_t kr = kernel_thread_start(d2s_power_action_thread, NULL, &th);
+	if (kr != KERN_SUCCESS) {
+		lck_mtx_lock(&periph_lock);
+		g_power_pending = false;
+		lck_mtx_unlock(&periph_lock);
+		return EIO;
+	}
+	thread_deallocate(th);
+	return 0;
+}
+
 SYSCTL_PROC(_kern, OID_AUTO, d2s_torch,
     CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     0, 0, sysctl_d2s_torch, "A", "S2MPB02 flashlight / torch control");
+
+SYSCTL_PROC(_kern, OID_AUTO, d2s_power_action,
+    CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    0, 0, sysctl_d2s_power_action, "A", "Exynos 9825 poweroff/reboot trigger");
 
 SYSCTL_PROC(_kern, OID_AUTO, d2s_usb_stat,
     CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,

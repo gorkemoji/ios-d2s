@@ -128,9 +128,44 @@ static NSArray *all_windows(void)
     return @[];
 }
 
+static void d2s_log_bt_state(NSString *tag)
+{
+    dlopen("/System/Library/PrivateFrameworks/BluetoothManager.framework/BluetoothManager", RTLD_NOW);
+    Class btCls = objc_getClass("BluetoothManager");
+    SEL shSel = @selector(sharedInstance);
+    id bt = (btCls && [btCls respondsToSelector:shSel])
+        ? ((id (*)(id, SEL))objc_msgSend)((id)btCls, shSel)
+        : nil;
+    if (bt) {
+        BOOL avail = [bt respondsToSelector:NSSelectorFromString(@"available")]
+            ? ((BOOL (*)(id, SEL))objc_msgSend)(bt, NSSelectorFromString(@"available")) : NO;
+        BOOL enabled = [bt respondsToSelector:NSSelectorFromString(@"enabled")]
+            ? ((BOOL (*)(id, SEL))objc_msgSend)(bt, NSSelectorFromString(@"enabled")) : NO;
+        BOOL powered = [bt respondsToSelector:NSSelectorFromString(@"powered")]
+            ? ((BOOL (*)(id, SEL))objc_msgSend)(bt, NSSelectorFromString(@"powered")) : NO;
+        BOOL connected = [bt respondsToSelector:NSSelectorFromString(@"connected")]
+            ? ((BOOL (*)(id, SEL))objc_msgSend)(bt, NSSelectorFromString(@"connected")) : NO;
+        int pstate = [bt respondsToSelector:NSSelectorFromString(@"powerState")]
+            ? ((int (*)(id, SEL))objc_msgSend)(bt, NSSelectorFromString(@"powerState")) : -1;
+        int scan = [bt respondsToSelector:NSSelectorFromString(@"isDeviceScanningEnabled")]
+            ? (((BOOL (*)(id, SEL))objc_msgSend)(bt, NSSelectorFromString(@"isDeviceScanningEnabled")) ? 1 : 0) : -1;
+        int pair = [bt respondsToSelector:NSSelectorFromString(@"devicePairingEnabled")]
+            ? (((BOOL (*)(id, SEL))objc_msgSend)(bt, NSSelectorFromString(@"devicePairingEnabled")) ? 1 : 0) : -1;
+        b2l_log([NSString stringWithFormat:@"BluetoothManager[%@]: avail=%d enabled=%d powered=%d connected=%d powerState=%d scan=%d pair=%d",
+                 tag, avail, enabled, powered, connected, pstate, scan, pair]);
+    } else {
+        b2l_log([NSString stringWithFormat:@"BluetoothManager[%@]: unavailable (cls=%@)", tag, btCls ? @"yes" : @"no"]);
+    }
+}
+
 static void look(void)
 {
     rounds++;
+    if (rounds == 1) {
+        d2s_log_bt_state(@"round 1");
+    } else if (rounds == 10) {
+        d2s_log_bt_state(@"round 10");
+    }
     NSArray *ws = all_windows();
     if (rounds == 1 || rounds == 10 || rounds == 60) {
         NSMutableString *m = [NSMutableString stringWithFormat:@"round %u: %lu windows:", rounds, (unsigned long)ws.count];
@@ -305,9 +340,225 @@ static void hook_flashlight(void)
     }
 }
 
-/* Watch kern.d2s_power_chord and trigger native Slide-to-Power-Off overlay */
+/* Standalone Power-Off / Restart overlay triggered by kern.d2s_power_chord */
 static dispatch_source_t g_chord_timer;
 static uint32_t g_chord_last;
+static UIWindow *g_power_window;
+
+static void d2s_trigger_power_action(const char *action)
+{
+    int rc = sysctlbyname("kern.d2s_power_action", NULL, NULL, (void *)action, strlen(action));
+    if (rc != 0) {
+        b2l_log([NSString stringWithFormat:@"kern.d2s_power_action(%s) failed errno=%d", action, errno]);
+    } else {
+        b2l_log([NSString stringWithFormat:@"kern.d2s_power_action(%s) dispatched", action]);
+    }
+}
+
+static UIImage *d2s_power_glyph_image(CGFloat size, UIColor *color)
+{
+    UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(size, size)];
+    return [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        CGContextRef c = ctx.CGContext;
+        CGContextSetStrokeColorWithColor(c, color.CGColor);
+        CGContextSetLineWidth(c, 2.8);
+        CGContextSetLineCap(c, kCGLineCapRound);
+        CGFloat cx = size * 0.5, cy = size * 0.54, rad = size * 0.32;
+        CGFloat gap = (CGFloat)(M_PI * 0.22);
+        CGContextAddArc(c, cx, cy, rad, -(CGFloat)M_PI_2 + gap, (CGFloat)(1.5 * M_PI) - gap, 0);
+        CGContextStrokePath(c);
+        CGContextMoveToPoint(c, cx, cy - rad * 1.15);
+        CGContextAddLineToPoint(c, cx, cy - rad * 0.15);
+        CGContextStrokePath(c);
+    }];
+}
+
+@interface D2SPowerMenuController : UIViewController
+@property (nonatomic, strong) UIVisualEffectView *blurView;
+@property (nonatomic, strong) UIView *trackView;
+@property (nonatomic, strong) UILabel *slideLabel;
+@property (nonatomic, strong) UIView *thumbView;
+@property (nonatomic, strong) UIButton *restartBtn;
+@property (nonatomic, strong) UIButton *cancelBtn;
+@property (nonatomic, strong) UILabel *cancelLabel;
+@property (nonatomic, assign) CGFloat panStartX;
+@end
+
+@implementation D2SPowerMenuController
+- (void)viewDidLoad
+{
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor clearColor];
+
+    UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark];
+    self.blurView = [[UIVisualEffectView alloc] initWithEffect:blur];
+    self.blurView.frame = self.view.bounds;
+    self.blurView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [self.view addSubview:self.blurView];
+    UITapGestureRecognizer *bgTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(dismissMenu)];
+    [self.blurView addGestureRecognizer:bgTap];
+
+    self.trackView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 268, 62)];
+    self.trackView.backgroundColor = [UIColor colorWithWhite:0.15 alpha:0.68];
+    self.trackView.layer.cornerRadius = 31;
+    self.trackView.clipsToBounds = YES;
+    [self.view addSubview:self.trackView];
+
+    self.slideLabel = [[UILabel alloc] initWithFrame:CGRectMake(62, 0, 198, 62)];
+    self.slideLabel.text = @"slide to power off";
+    self.slideLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.92];
+    self.slideLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightMedium];
+    self.slideLabel.textAlignment = NSTextAlignmentCenter;
+    [self.trackView addSubview:self.slideLabel];
+
+    self.thumbView = [[UIView alloc] initWithFrame:CGRectMake(4, 4, 54, 54)];
+    self.thumbView.backgroundColor = [UIColor whiteColor];
+    self.thumbView.layer.cornerRadius = 27;
+    UIImageView *glyph = [[UIImageView alloc] initWithFrame:CGRectMake(13, 13, 28, 28)];
+    glyph.image = d2s_power_glyph_image(28.0, [UIColor systemRedColor]);
+    [self.thumbView addSubview:glyph];
+    [self.trackView addSubview:self.thumbView];
+
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleSlide:)];
+    [self.thumbView addGestureRecognizer:pan];
+
+    self.restartBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.restartBtn.frame = CGRectMake(0, 0, 220, 48);
+    self.restartBtn.backgroundColor = [UIColor colorWithRed:0.18 green:0.45 blue:0.85 alpha:0.82];
+    self.restartBtn.layer.cornerRadius = 24;
+    [self.restartBtn setTitle:@"Restart" forState:UIControlStateNormal];
+    [self.restartBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    self.restartBtn.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+    [self.restartBtn addTarget:self action:@selector(handleRestart) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:self.restartBtn];
+
+    self.cancelBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.cancelBtn.frame = CGRectMake(0, 0, 56, 56);
+    self.cancelBtn.backgroundColor = [UIColor colorWithWhite:0.95 alpha:0.22];
+    self.cancelBtn.layer.cornerRadius = 28;
+    [self.cancelBtn setTitle:@"✕" forState:UIControlStateNormal];
+    [self.cancelBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    self.cancelBtn.titleLabel.font = [UIFont systemFontOfSize:22 weight:UIFontWeightRegular];
+    [self.cancelBtn addTarget:self action:@selector(dismissMenu) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:self.cancelBtn];
+
+    self.cancelLabel = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 120, 20)];
+    self.cancelLabel.text = @"Cancel";
+    self.cancelLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.85];
+    self.cancelLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightRegular];
+    self.cancelLabel.textAlignment = NSTextAlignmentCenter;
+    [self.view addSubview:self.cancelLabel];
+}
+
+- (void)viewDidLayoutSubviews
+{
+    [super viewDidLayoutSubviews];
+    CGSize sz = self.view.bounds.size;
+    CGFloat safeTop = self.view.safeAreaInsets.top;
+    CGFloat safeBot = self.view.safeAreaInsets.bottom;
+    self.trackView.center = CGPointMake(sz.width * 0.5, MAX(safeTop + 76, 118));
+    self.restartBtn.center = CGPointMake(sz.width * 0.5, CGRectGetMaxY(self.trackView.frame) + 42);
+    self.cancelLabel.center = CGPointMake(sz.width * 0.5, sz.height - MAX(safeBot, 20) - 24);
+    self.cancelBtn.center = CGPointMake(sz.width * 0.5, CGRectGetMinY(self.cancelLabel.frame) - 36);
+}
+
+- (void)handleSlide:(UIPanGestureRecognizer *)pan
+{
+    CGFloat maxX = self.trackView.bounds.size.width - 58.0;
+    if (pan.state == UIGestureRecognizerStateBegan) {
+        self.panStartX = self.thumbView.frame.origin.x;
+    } else if (pan.state == UIGestureRecognizerStateChanged) {
+        CGFloat tx = [pan translationInView:self.trackView].x;
+        CGFloat x = MIN(MAX(4.0, self.panStartX + tx), maxX);
+        CGRect f = self.thumbView.frame;
+        f.origin.x = x;
+        self.thumbView.frame = f;
+        CGFloat progress = (maxX > 4.0) ? ((x - 4.0) / (maxX - 4.0)) : 0.0;
+        self.slideLabel.alpha = MAX(0.0, 1.0 - progress * 1.15);
+    } else if (pan.state == UIGestureRecognizerStateEnded || pan.state == UIGestureRecognizerStateCancelled) {
+        CGFloat x = self.thumbView.frame.origin.x;
+        CGFloat threshold = 4.0 + (maxX - 4.0) * 0.75;
+        if (pan.state == UIGestureRecognizerStateEnded && x >= threshold) {
+            self.view.userInteractionEnabled = NO;
+            self.slideLabel.text = @"Shutting down...";
+            self.slideLabel.alpha = 1.0;
+            [UIView animateWithDuration:0.15 animations:^{
+                CGRect f = self.thumbView.frame;
+                f.origin.x = maxX;
+                self.thumbView.frame = f;
+            }];
+            d2s_trigger_power_action("poweroff");
+        } else {
+            [UIView animateWithDuration:0.25 animations:^{
+                CGRect f = self.thumbView.frame;
+                f.origin.x = 4.0;
+                self.thumbView.frame = f;
+                self.slideLabel.alpha = 1.0;
+            }];
+        }
+    }
+}
+
+- (void)handleRestart
+{
+    self.view.userInteractionEnabled = NO;
+    [self.restartBtn setTitle:@"Restarting..." forState:UIControlStateNormal];
+    d2s_trigger_power_action("reboot");
+}
+
+- (void)dismissMenu
+{
+    UIWindow *w = g_power_window;
+    if (!w) return;
+    b2l_log(@"power menu dismissed");
+    self.view.userInteractionEnabled = NO;
+    [UIView animateWithDuration:0.18 animations:^{
+        w.alpha = 0.0;
+    } completion:^(BOOL finished) {
+        (void)finished;
+        w.hidden = YES;
+        w.rootViewController = nil;
+        if (g_power_window == w) {
+            g_power_window = nil;
+        }
+    }];
+}
+@end
+
+static void d2s_show_power_menu(void)
+{
+    if (g_power_window && !g_power_window.hidden) {
+        b2l_log(@"power menu already visible");
+        return;
+    }
+    UIWindowScene *activeScene = nil;
+    UIWindowScene *anyScene = nil;
+    for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+        if ([s isKindOfClass:[UIWindowScene class]]) {
+            UIWindowScene *ws = (UIWindowScene *)s;
+            if (!anyScene) anyScene = ws;
+            if (ws.activationState == UISceneActivationStateForegroundActive) {
+                activeScene = ws;
+                break;
+            }
+        }
+    }
+    UIWindowScene *scene = activeScene ?: anyScene;
+    UIWindow *w = scene
+        ? [[UIWindow alloc] initWithWindowScene:scene]
+        : [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    w.frame = UIScreen.mainScreen.bounds;
+    w.windowLevel = UIWindowLevelAlert + 100;
+    w.backgroundColor = [UIColor clearColor];
+    w.rootViewController = [D2SPowerMenuController new];
+    w.alpha = 0.0;
+    g_power_window = w;
+    [w makeKeyAndVisible];
+    [UIView animateWithDuration:0.18 animations:^{
+        w.alpha = 1.0;
+    }];
+    b2l_log(@"presented standalone power menu");
+}
 
 static void start_power_chord_watcher(void)
 {
@@ -328,19 +579,7 @@ static void start_power_chord_watcher(void)
         g_chord_last = cur;
         dispatch_async(dispatch_get_main_queue(), ^{
             b2l_log([NSString stringWithFormat:@"power+vol chord #%u detected", cur]);
-            Class wsCls = objc_getClass("SBMainWorkspace");
-            SEL shSel = @selector(sharedInstance);
-            id ws = (wsCls && [wsCls respondsToSelector:shSel])
-                ? ((id (*)(id, SEL))objc_msgSend)((id)wsCls, shSel)
-                : nil;
-            SEL pdSel = NSSelectorFromString(@"presentPowerDownTransientOverlay");
-            if (ws && [ws respondsToSelector:pdSel]) {
-                ((void (*)(id, SEL))objc_msgSend)(ws, pdSel);
-                b2l_log(@"presented power down overlay");
-            } else {
-                b2l_log([NSString stringWithFormat:@"power down overlay unavailable (wsCls=%@ ws=%@)",
-                    wsCls ? @"yes" : @"no", ws ? NSStringFromClass([ws class]) : @"nil"]);
-            }
+            d2s_show_power_menu();
         });
     });
     dispatch_resume(g_chord_timer);
@@ -403,147 +642,21 @@ static void apply_plain_vibrancy_if_needed(void)
     }
 }
 
-static void d2s_dismiss_powerdown(id vc)
-{
-    static BOOL in_dismiss;
-    if (in_dismiss) return;
-    in_dismiss = YES;
-    b2l_log(@"powerDown cancel/dismiss requested");
-
-    Class wsCls = objc_getClass("SBMainWorkspace");
-    SEL shSel = @selector(sharedInstance);
-    id ws = (wsCls && [wsCls respondsToSelector:shSel])
-        ? ((id (*)(id, SEL))objc_msgSend)((id)wsCls, shSel)
-        : nil;
-
-    SEL dm0 = NSSelectorFromString(@"dismissPowerDownTransientOverlay");
-    if (ws && [ws respondsToSelector:dm0]) {
-        ((void (*)(id, SEL))objc_msgSend)(ws, dm0);
-        b2l_log(@"called dismissPowerDownTransientOverlay");
-    }
-    SEL dm1 = NSSelectorFromString(@"dismissPowerDownTransientOverlayWithCompletion:");
-    if (ws && [ws respondsToSelector:dm1]) {
-        ((void (*)(id, SEL, id))objc_msgSend)(ws, dm1, nil);
-        b2l_log(@"called dismissPowerDownTransientOverlayWithCompletion:");
-    }
-
-    SEL mgrSel = NSSelectorFromString(@"transientOverlayPresentationManager");
-    id mgr = (ws && [ws respondsToSelector:mgrSel])
-        ? ((id (*)(id, SEL))objc_msgSend)(ws, mgrSel)
-        : nil;
-    if (!mgr) {
-        Class mgrCls = objc_getClass("SBTransientOverlayPresentationManager");
-        if (mgrCls && [mgrCls respondsToSelector:shSel]) {
-            mgr = ((id (*)(id, SEL))objc_msgSend)((id)mgrCls, shSel);
-        }
-    }
-    Class reqCls = objc_getClass("SBTransientOverlayDismissalRequest");
-    id req = nil;
-    SEL rvc = NSSelectorFromString(@"dismissalRequestForViewController:");
-    SEL rall = NSSelectorFromString(@"dismissalRequestForAllViewControllers");
-    if (reqCls && vc && [reqCls respondsToSelector:rvc]) {
-        req = ((id (*)(id, SEL, id))objc_msgSend)((id)reqCls, rvc, vc);
-    } else if (reqCls && [reqCls respondsToSelector:rall]) {
-        req = ((id (*)(id, SEL))objc_msgSend)((id)reqCls, rall);
-    }
-    if (req) {
-        SEL sa = NSSelectorFromString(@"setAnimated:");
-        if ([req respondsToSelector:sa]) {
-            ((void (*)(id, SEL, BOOL))objc_msgSend)(req, sa, YES);
-        }
-        SEL perf = NSSelectorFromString(@"performDismissalRequest:");
-        if (mgr && [mgr respondsToSelector:perf]) {
-            ((void (*)(id, SEL, id))objc_msgSend)(mgr, perf, req);
-            b2l_log(@"performed SBTransientOverlayDismissalRequest");
-        }
-    }
-
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-        for (UIWindow *w in all_windows()) {
-            NSString *wn = NSStringFromClass([w class]);
-            NSString *rn = w.rootViewController ? NSStringFromClass([w.rootViewController class]) : @"";
-            if (!w.hidden && ([wn rangeOfString:@"PowerDown" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-                              [rn rangeOfString:@"PowerDown" options:NSCaseInsensitiveSearch].location != NSNotFound)) {
-                w.hidden = YES;
-                b2l_log([NSString stringWithFormat:@"fallback hid %@/%@", wn, rn]);
-            }
-        }
-    });
-    in_dismiss = NO;
-}
-
-static void (*orig_pd_cancel)(id, SEL);
-static void (*orig_pd_ws_dismiss)(id, SEL, id);
-
-static void d2s_pd_cancel(id self, SEL cmd)
-{
-    if (orig_pd_cancel) { @try { orig_pd_cancel(self, cmd); } @catch (id e) { (void)e; } }
-    d2s_dismiss_powerdown(self);
-}
-
-static void d2s_pd_ws_dismiss(id self, SEL cmd, id vc)
-{
-    if (orig_pd_ws_dismiss) { @try { orig_pd_ws_dismiss(self, cmd, vc); } @catch (id e) { (void)e; } }
-    d2s_dismiss_powerdown(vc);
-}
-
-static void hook_powerdown_cancel(void)
-{
-    static BOOL done_sbpd, done_uipd, done_ws;
-    if (!done_sbpd) {
-        Class c = objc_getClass("SBPowerDownViewController");
-        if (c) {
-            Method m = class_getInstanceMethod(c, NSSelectorFromString(@"cancel"));
-            if (m) {
-                orig_pd_cancel = (void *)method_setImplementation(m, (IMP)d2s_pd_cancel);
-                b2l_log(@"SBPowerDownViewController -cancel hooked");
-            } else {
-                b2l_log(@"SBPowerDownViewController present without -cancel");
-            }
-            done_sbpd = YES;
-        }
-    }
-    if (!done_uipd) {
-        Class c = objc_getClass("SBUIPowerDownViewController");
-        if (c) {
-            Method m = class_getInstanceMethod(c, NSSelectorFromString(@"cancel"));
-            if (m && !orig_pd_cancel) {
-                orig_pd_cancel = (void *)method_setImplementation(m, (IMP)d2s_pd_cancel);
-                b2l_log(@"SBUIPowerDownViewController -cancel hooked");
-            }
-            done_uipd = YES;
-        }
-    }
-    if (!done_ws) {
-        Class c = objc_getClass("SBMainWorkspace");
-        if (c) {
-            Method m = class_getInstanceMethod(c, NSSelectorFromString(@"powerDownViewControllerRequestsDismissal:"));
-            if (m) {
-                orig_pd_ws_dismiss = (void *)method_setImplementation(m, (IMP)d2s_pd_ws_dismiss);
-                b2l_log(@"SBMainWorkspace -powerDownViewControllerRequestsDismissal: hooked");
-            }
-            done_ws = YES;
-        }
-    }
-}
-
 static void image_added(const struct mach_header *mh, intptr_t slide)
 {
     (void)mh; (void)slide;
     hook_module_caps();
     hook_sb_fps();
     hook_flashlight();
-    hook_powerdown_cancel();
 }
 
 __attribute__((constructor)) static void d2s_springboard_init(void)
 {
-    b2l_log(@"d2s-springboard (sb_fps + vibrancy + flashlight + power-chord + powerdown-cancel + rotation-ready) loaded");
+    b2l_log(@"d2s-springboard (sb_fps + vibrancy + flashlight + standalone-power-menu + rotation-ready) loaded");
     apply_plain_vibrancy_if_needed();
     hook_module_caps();
     hook_sb_fps();
     hook_flashlight();
-    hook_powerdown_cancel();
     start_power_chord_watcher();
     _dyld_register_func_for_add_image(image_added);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ look(); });

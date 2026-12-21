@@ -50,7 +50,7 @@ d2s_make_orientation(int value)
 	id obj = cls ? ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("alloc")) : nil;
 	if (obj == nil) return nil;
 	return ((id (*)(id, SEL, int, double))objc_msgSend)(obj, sel_registerName("initWithOrientation:andTimestamp:"),
-	    value, CFAbsoluteTimeGetCurrent());
+	    value, [NSDate timeIntervalSinceReferenceDate]);
 }
 
 static void
@@ -124,7 +124,7 @@ d2s_ori_poll_thread(__unused void *arg)
 			psay("kern.d2s_orientation -> %d", val);
 			d2s_orientation_push(val);
 		}
-		usleep(200000);
+		usleep(50000);
 	}
 	return NULL;
 }
@@ -197,6 +197,8 @@ d2s_install_orientation_hooks(void)
 		for (unsigned i = 0; i < sizeof(denied) / sizeof(denied[0]); i++)
 			if (strcmp(me, denied[i]) == 0)
 				ok = icons && i < 3;
+		if (strstr(me, "Poster") != NULL || strstr(me, "Photo") != NULL ||
+		    strstr(me, "SlideShow") != NULL || strstr(me, "Wallpaper") != NULL) ok = false;
 	}
 	if (!ok) {
 		/* not the window server: no device, as the hidden plug-in of B1L-0049. NOT released: -[_MTLDevice dealloc]
